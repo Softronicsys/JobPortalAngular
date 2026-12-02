@@ -157,7 +157,18 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                 }
 
                 /* Resume rather than restart: if answers already exist the
-                   applicant is reconnecting after a drop. */
+                   applicant is reconnecting after a drop.
+
+                   Only worth asking once the interview has actually been
+                   started. On a first visit the attempt is still Waiting,
+                   there is nothing to resume, and GetProgress would be
+                   refused for exactly that reason - a failed call whose
+                   failure means nothing is wrong. */
+                if (!access.HasStarted) {
+                    this.state = 'consent';
+                    return;
+                }
+
                 this.api.getProgress(this.token, access.AttemptId).subscribe(
                     progress => {
                         if (progress && progress.AnsweredCount > 0) {
@@ -415,8 +426,20 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         if (!this.canStart) { return; }
 
         this.state = 'arming';
+        var self = this;
         var attemptId = this.access.AttemptId;
 
+        /* THIS press is the start of the interview, not the click on the
+           email link that got them here. StartInterview moves the attempt
+           from Waiting to InProgress, which is what HR's screen reads - and
+           it has to come FIRST, because every other call in this room is
+           refused unless the attempt is already InProgress. */
+        this.api.startInterview(this.token, attemptId).subscribe(
+            function () { self.recordConsents(attemptId); },
+            function (err) { self.fail(self.messageFrom(err, 'The interview could not be started.')); });
+    }
+
+    private recordConsents(attemptId: number) {
         /* One at a time rather than in parallel: the rows are append-only
            evidence and a failure part-way should leave a coherent trail. */
         this.api.recordConsent(this.token, attemptId, 'Terms', true, this.policyVersion).subscribe(

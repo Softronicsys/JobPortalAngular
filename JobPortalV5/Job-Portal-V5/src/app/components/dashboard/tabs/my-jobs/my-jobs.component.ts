@@ -171,6 +171,29 @@ export class MyJobsComponent implements OnInit {
             && s.Stage !== 'Expired';
     }
 
+    /* HIDDEN, NOT REMOVED.
+
+       The client has settled on email as the only way an interview link
+       reaches a candidate, so the portal must not offer a second door to
+       the same thing. The CTA and the instruction under it are gated off
+       here rather than deleted: the stage logic, the routes and
+       openAiScreening are all still in place, so restoring them is this
+       one flag and nothing else.
+
+       The whole cell goes, statuses included - Waiting for HR Approval,
+       Interview Submitted and Interview Closed as well as the buttons. The
+       client wants no trace of the AI interview on this page, so a row that
+       has a screening now looks exactly like a row that does not. The
+       column header was already an empty <th>, so nothing is left dangling.
+
+       item is kept in the signature: the per-row decision comes back the
+       moment the flag does. */
+    showAiScreeningCta: boolean = false;
+
+    aiScreeningHidden(item: any): boolean {
+        return !this.showAiScreeningCta;
+    }
+
     /* The sentence under the label - the server's own wording, so the portal
        and the emails say the same thing. */
     aiScreeningMessage(item: any): string {

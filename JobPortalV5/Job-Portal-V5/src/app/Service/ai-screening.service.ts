@@ -158,6 +158,11 @@ export interface ScreeningRoomAccess {
     SupportContactName: string;
     SupportContactChannel: string;
     Questions: ScreeningQuestion[];
+    /* True only once START AI INTERVIEW has been pressed - on this visit or
+       an earlier one. False means the link was opened and nothing more, so
+       there is no progress to resume and the room's other endpoints will
+       refuse the call until startInterview runs. */
+    HasStarted?: boolean;
     Theme: ScreeningTheme;
 }
 
@@ -248,6 +253,18 @@ export class AiScreeningService {
         return this.http.get<ScreeningRoomAccess>(
             this.url('api/AIScreeningAttempt/OpenInterview'),
             { params: { token: roomToken } });
+    }
+
+    /* START AI INTERVIEW. Separate from openInterview because opening the
+       link is not starting the interview: until this call the attempt stays
+       Waiting, so HR's screen does not claim an interview is under way on
+       the strength of a clicked link. It is also what unlocks the room's
+       other calls, which all require the attempt to be InProgress. */
+    startInterview(roomToken: string, attemptId: number): Observable<any> {
+        return this.http.post<any>(
+            this.url('api/AIScreeningAttempt/StartInterview'),
+            null,
+            { params: { token: roomToken, attemptId: String(attemptId) } });
     }
 
     getConsentState(roomToken: string, attemptId: number): Observable<ScreeningConsentState> {
