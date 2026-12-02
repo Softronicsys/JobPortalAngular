@@ -186,7 +186,18 @@
         </div>
         <div class="air-bar"><i [style.width.%]="(answeredCount / totalCount) * 100"></i></div>
 
-        <div class="air-question">{{ currentQuestion?.QuestionText }}</div>
+        <!-- The question itself appears only once the sitting is under way.
+             Before that it would be readable for as long as the applicant
+             cared to leave the page sitting there, which defeats the timed
+             questions and makes the first answer incomparable with the rest.
+             The lead-in counts as under way - a few seconds to read it is
+             the point of the countdown. -->
+        <div class="air-question" *ngIf="!isAwaitingStart">{{ currentQuestion?.QuestionText }}</div>
+
+        <!-- Something in its place, so the panel does not look broken. -->
+        <div class="air-question air-question-waiting" *ngIf="isAwaitingStart">
+          Your question appears when you start answering.
+        </div>
 
         <div class="air-actions">
           <!-- The button is for the FIRST question only: nothing records
@@ -209,16 +220,15 @@
             {{ isLastQuestion ? 'FINISH AND SUBMIT' : 'GO TO THE NEXT QUESTION' }}
           </button>
 
-          <!-- No button while the answer uploads.
+          <!-- While the answer uploads.
 
-               There used to be a disabled "UPLOADING…" one here, and it was
-               removed on the client's request: between questions it flashes
-               up for a moment and reads as a control rather than progress.
-
-               The uploading STATE stays - it is what stops a second
-               recording starting mid-upload, and what sends the applicant
-               back to the same question with an error if the upload fails
-               rather than silently dropping the answer. -->
+               Worded as what is about to happen rather than as the mechanic:
+               "UPLOADING..." read as a control and told the applicant nothing
+               they wanted to know. On the last question there is no next one,
+               so it says what is actually happening instead. -->
+          <button *ngIf="state === 'uploading'" class="air-start" disabled>
+            {{ isLastQuestion ? 'SUBMITTING YOUR INTERVIEW…' : 'STARTING NEXT QUESTION…' }}
+          </button>
         </div>
 
         <p class="air-hint">

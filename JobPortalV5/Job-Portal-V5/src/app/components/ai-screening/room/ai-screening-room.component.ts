@@ -749,6 +749,20 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
 
     /* Whether moving on from here ends the interview rather than opening
        another question. The button says what it will actually do. */
+    /* True in the one moment before the sitting begins: the applicant is
+       looking at the room with START ANSWERING in front of them and has not
+       pressed it yet. It is also true for someone who reconnects between
+       questions, which is the same situation - nothing is recording and
+       nothing should be read yet.
+
+       Used to keep the question hidden until then. Showing it earlier let an
+       applicant read and rehearse the first question for as long as they
+       liked, which the timed ones are meant to prevent and which made the
+       first answer not comparable with the rest. */
+    get isAwaitingStart(): boolean {
+        return this.state === 'ready' && !this.autoStartIn;
+    }
+
     get isLastQuestion(): boolean {
         var remaining = 0;
         for (var i = 0; i < this.questions.length; i++) {
