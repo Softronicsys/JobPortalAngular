@@ -231,7 +231,16 @@ export class AiScreeningScheduleComponent implements OnInit {
         return !!(this.invite && this.invite.IsScheduled && this.invite.ReschedulesRemaining === 1);
     }
 
-    /* When the room link works, either side of the slot. */
+    /* The window to TURN UP in, which is what these two settings describe.
+
+       This used to say the link stops "after your slot ends", because that
+       is what the server did - it added the grace to the slot end. It now
+       counts from the moment the room opens, so the sentence has to say so:
+       an applicant who reads "2 minutes after your slot ends" and arrives
+       late has been told the wrong thing.
+
+       Once they are in, the sitting has its own hour - that is not part of
+       this sentence, which is only about when the link lets them in. */
     get accessText(): string {
         if (!this.invite) { return ''; }
 
@@ -243,8 +252,8 @@ export class AiScreeningScheduleComponent implements OnInit {
             : 'Your interview link opens at your start time';
 
         var closes = after > 0
-            ? ', and stops working ' + this.minutesText(after) + ' after your slot ends.'
-            : ', and stops working when your slot ends.';
+            ? ', and you have ' + this.minutesText(after) + ' from then to open it.'
+            : ', and must be opened straight away.';
 
         return opens + closes;
     }
