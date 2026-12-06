@@ -1,5 +1,5 @@
 import { Injectable } from '@angular/core';
-import { HttpClient, HttpHeaders } from '@angular/common/http';
+import { HttpClient, HttpHeaders, HttpRequest, HttpEvent } from '@angular/common/http';
 import { Observable } from 'rxjs';
 import { AppConfigService } from './app-config.service';
 
@@ -222,8 +222,141 @@ export class AiScreeningService {
         return this.http.get<ScreeningMyStatus>(this.url('api/AIScreeningAttempt/MyScreening'));
     }
 
+    /* Which open copy of the room this page is. One per page load, so two
+       tabs on the same link are two sessions and the API can tell them apart:
+       the newest one to claim the interview is the one allowed to record. */
+    readonly roomSessionId: string = AiScreeningService.inheritOrNewSessionId();
+
+    /* A REFRESH IS THE SAME TAB, NOT A NEW ONE.
+       Without this a reloaded page arrives as a new session while the old
+       page's heartbeat is still fresh on the server, and is told the
+       interview is "open somewhere else". So the room hands its session id
+       over as the page unloads (handOffRoomSession), and the next load of
+       the same tab takes it back.
+
+       sessionStorage, because it belongs to the tab: a new tab never sees
+       it. The hand-over is taken (and removed) on load and only honoured if
+       it is seconds old, so a tab duplicated later - which copies
+       sessionStorage - does not inherit a session that is still in use. */
+    private static readonly handOffKey = 'ai-screening-room-session';
+    private static readonly handOffMaxAgeMs = 30000;
+
+    private static inheritOrNewSessionId(): string {
+        try {
+            var raw = window.sessionStorage.getItem(AiScreeningService.handOffKey);
+            window.sessionStorage.removeItem(AiScreeningService.handOffKey);
+            if (raw) {
+                var saved = JSON.parse(raw);
+                if (saved && saved.id && Date.now() - saved.at < AiScreeningService.handOffMaxAgeMs) {
+                    return saved.id;
+                }
+            }
+        } catch (e) { /* storage unavailable - a fresh session is fine */ }
+        return AiScreeningService.newSessionId();
+    }
+
+    /* Tells the server this page is closing, so the interview stops counting
+       as open here. A beacon, because it is the one request a closing page
+       can rely on; text/plain, because a beacon may not send custom headers
+       and anything else would need a CORS preflight it never gets to make.
+       Best-effort: if it is lost, the claim simply goes stale on its own. */
+    leaveRoomSession(roomToken: string, attemptId: number) {
+        try {
+            var nav: any = navigator;
+            if (!nav.sendBeacon) { return; }
+            var body = JSON.stringify({ AttemptId: attemptId, Token: roomToken, Session: this.roomSessionId });
+            nav.sendBeacon(this.url('api/AIScreeningRoom/LeaveSession'),
+                           new Blob([body], { type: 'text/plain' }));
+        } catch (e) { /* the page is closing anyway */ }
+    }
+
+    /* Called by the room as the page unloads, while it holds the interview. */
+    handOffRoomSession() {
+        try {
+            window.sessionStorage.setItem(AiScreeningService.handOffKey,
+                JSON.stringify({ id: this.roomSessionId, at: Date.now() }));
+        } catch (e) { /* storage unavailable */ }
+    }
+
+    private static newSessionId(): string {
+        var c: any = (window as any).crypto;
+        var bytes = new Array(16);
+        if (c && c.getRandomValues) {
+            var buf = new Uint8Array(16);
+            c.getRandomValues(buf);
+            for (var i = 0; i < 16; i++) { bytes[i] = buf[i]; }
+        } else {
+            for (var j = 0; j < 16; j++) { bytes[j] = Math.floor(Math.random() * 256); }
+        }
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        var hex = bytes.map(function (b: number) { return (b < 16 ? '0' : '') + b.toString(16); }).join('');
+        return hex.substr(0, 8) + '-' + hex.substr(8, 4) + '-' + hex.substr(12, 4) + '-' +
+               hex.substr(16, 4) + '-' + hex.substr(20, 12);
+    }
+
     private roomHeaders(roomToken: string): HttpHeaders {
-        return new HttpHeaders({ 'X-Room-Token': roomToken });
+        return new HttpHeaders({ 'X-Room-Token': roomToken, 'X-Room-Session': this.roomSessionId });
+    }
+
+    /* Makes this tab the one in use. The newest claim wins, so reopening the
+       link in a new tab or on another device takes over from the old one. */
+    claimRoomSession(roomToken: string, attemptId: number): Observable<{ Active: boolean }> {
+        return this.http.post<{ Active: boolean }>(
+            this.url('api/AIScreeningRoom/ClaimSession'),
+            { AttemptId: attemptId },
+            { headers: this.roomHeaders(roomToken) });
+    }
+
+    /* Asked on opening a started interview: is another tab or device in it
+       right now? Read-only - asking does not take anything over. */
+    getRoomSessionState(roomToken: string, attemptId: number): Observable<{ HeldElsewhere: boolean }> {
+        return this.http.get<{ HeldElsewhere: boolean }>(
+            this.url('api/AIScreeningRoom/GetSessionState'),
+            { headers: this.roomHeaders(roomToken), params: { AttemptId: String(attemptId) } });
+    }
+
+    /* Whether this tab is still the one in use. */
+    roomHeartbeat(roomToken: string, attemptId: number): Observable<{ Active: boolean }> {
+        return this.http.post<{ Active: boolean }>(
+            this.url('api/AIScreeningRoom/Heartbeat'),
+            { AttemptId: attemptId },
+            { headers: this.roomHeaders(roomToken) });
+    }
+
+    /* The candidate left the interview tab and came back. */
+    reportTabSwitch(roomToken: string, attemptId: number, attemptQuestionId: number,
+                    awaySeconds: number, whileRecording: boolean): Observable<any> {
+        return this.http.post<any>(
+            this.url('api/AIScreeningRoom/ReportTabSwitch'),
+            {
+                AttemptId: attemptId,
+                AttemptQuestionId: attemptQuestionId || null,
+                AwaySeconds: awaySeconds,
+                WhileRecording: whileRecording
+            },
+            { headers: this.roomHeaders(roomToken) });
+    }
+
+    /* The camera or microphone stopped working (restored false), or works
+       again after the pause (restored true). Kind: camera | microphone |
+       permission. For HR's integrity panel. */
+    reportDeviceIssue(roomToken: string, attemptId: number, report: {
+        attemptQuestionId: number, kind: string, restored: boolean,
+        whileRecording: boolean, secondsIntoAnswer: number, pausedSeconds: number
+    }): Observable<any> {
+        return this.http.post<any>(
+            this.url('api/AIScreeningRoom/ReportDeviceIssue'),
+            {
+                AttemptId: attemptId,
+                AttemptQuestionId: report.attemptQuestionId || null,
+                Kind: report.kind,
+                Restored: report.restored,
+                WhileRecording: report.whileRecording,
+                SecondsIntoAnswer: report.secondsIntoAnswer,
+                PausedSeconds: report.pausedSeconds
+            },
+            { headers: this.roomHeaders(roomToken) });
     }
 
     /* ---- the scheduling page --------------------------------------------- */
@@ -291,17 +424,21 @@ export class AiScreeningService {
        multipart/form-data: Content-Type is deliberately NOT set, so the browser
        adds the multipart boundary itself. */
     uploadAnswer(roomToken: string, attemptId: number, attemptQuestionId: number,
-                 durationSeconds: number, file: Blob, fileName: string): Observable<any> {
+                 durationSeconds: number, file: Blob, fileName: string): Observable<HttpEvent<any>> {
         var form = new FormData();
         form.append('AttemptId', String(attemptId));
         form.append('AttemptQuestionId', String(attemptQuestionId));
         form.append('DurationSeconds', String(durationSeconds));
         form.append('file', file, fileName);
 
-        return this.http.post<any>(
+        /* As events, with upload progress, rather than a single reply. The
+           room watches the progress to tell a slow upload from a dead one:
+           a connection that drops mid-upload often raises no error at all
+           for minutes, and the room would otherwise sit there waiting. */
+        return this.http.request<any>(new HttpRequest('POST',
             this.url('api/AIScreeningRoom/UploadAnswer'),
             form,
-            { headers: this.roomHeaders(roomToken) });
+            { headers: this.roomHeaders(roomToken), reportProgress: true }));
     }
 
     /* What the room observed while one answer was recorded.

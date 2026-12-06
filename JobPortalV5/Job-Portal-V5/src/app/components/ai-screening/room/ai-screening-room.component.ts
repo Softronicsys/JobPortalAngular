@@ -11,6 +11,11 @@ import {
 import { applyScreeningTheme } from '../screening-theme';
 import { SpeechMonitor, playSilenceCue } from '../speech-monitor';
 import { PoseTracker } from '../pose-tracker';
+import { HttpEventType } from '@angular/common/http';
+import {
+    PendingAnswer, RecordingChunk, pendingKey, savePendingAnswer, deletePendingAnswer,
+    loadPendingAnswers, appendRecordingChunk, clearRecordingChunks
+} from '../pending-answers';
 
 /* MediaRecorder is absent from the DOM typings shipped with TypeScript 2.7,
    which is what this project builds with. */
@@ -52,8 +57,106 @@ declare var MediaRecorder: any;
 export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChecked {
 
     /* 'loading' | 'consent' | 'arming' | 'ready' | 'recording' | 'uploading'
-       | 'done' | 'error' */
+       | 'offline' | 'done' | 'error' | 'superseded' */
     state = 'loading';
+
+    /* LOSING THE CONNECTION.
+       A recorded answer is kept - in memory as `pending`, and on disk in
+       IndexedDB (pending-answers.ts) - from the moment its recording stops
+       until the server confirms it. If the connection is down when it is
+       sent, or drops while it is going, the room goes to 'offline': it asks
+       the candidate to reconnect and not to close the page, and does not move
+       on. It retries on its own, on the browser's 'online' event and on a
+       timer, and the next question appears only once the answer is stored.
+
+       Recording itself needs no connection, so dropping mid-answer does not
+       stop it; the candidate sees a banner (networkDown) and the answer waits
+       like any other once they finish. */
+    networkDown = false;
+    uploadPercent = 0;
+    /* What the room is waiting to deliver: an answer, the final submit, or
+       neither (the connection dropped between questions - nothing is owed,
+       but the interview must not carry on without a connection). */
+    private pending: PendingAnswer = null;
+    private pendingFinish = false;
+    private uploadSub: any = null;
+    private finishSub: any = null;
+    private retryHandle: any = null;
+    private readonly retryMs = 5000;
+    private watchdogHandle: any = null;
+    private lastProgressAt = 0;
+    /* No upload progress for this long and the upload is presumed dead.
+       Generous, because after the last byte goes the server still has to
+       store the file before it answers. */
+    private readonly stallMs = 45000;
+    private onlineHandler: any = null;
+    private offlineHandler: any = null;
+    private beforeUnloadHandler: any = null;
+    /* Answers left over from an earlier page load, being delivered before
+       the interview continues. */
+    private leftovers: PendingAnswer[] = [];
+    private deliveringLeftovers = false;
+    private saving: Promise<void> = Promise.resolve();
+    private chunkWrites: Promise<void> = Promise.resolve();
+    private pageHideHandler: any = null;
+    private leftoversDelivered = 0;
+    private leftoversInterrupted = 0;
+
+    /* ONE ACTIVE TAB.
+       Every page load is its own room session (AiScreeningService.
+       roomSessionId). Once the interview has started this tab claims it; the
+       newest claim wins, so reopening the link elsewhere takes over and this
+       tab goes to 'superseded'. It finds out three ways, fastest first: a
+       BroadcastChannel message from a tab in the same browser, the heartbeat
+       below, or a 409 on its next write. */
+    private heartbeatHandle: any = null;
+    private readonly heartbeatMs = 10000;
+    private channel: any = null;
+    /* Set when this tab has been replaced, so the recorder's onstop does not
+       upload a half answer over the top of the tab that took over. */
+    private discardRecording = false;
+    /* True while THIS tab holds the interview (claimed, guards running). */
+    private holdsSession = false;
+    /* True when this tab was stopped before it began - it opened a link that
+       was already running elsewhere. Continuing here then just carries on
+       into the normal start; there is no recording here to recover. */
+    pendingResume = false;
+
+    /* TAB SWITCHING.
+       A page cannot stop someone switching tabs, so this detects it instead:
+       the moment the tab is hidden is noted, and on return the absence is
+       reported to HR and the candidate is told it was recorded. */
+    tabWarning = '';
+    private tabSwitchCount = 0;
+    private hiddenAt = 0;
+    private hiddenWhileRecording = false;
+    private hiddenQuestionId = 0;
+    private visibilityHandler: any = null;
+
+    /* LOSING THE CAMERA OR MICROPHONE (scenarios 3, 4 and 5).
+       An unplugged device, or permission withdrawn from the address bar,
+       ends its track. If that happens mid-answer, the recording stops and
+       what was captured is kept AS the answer - the same rule as a refresh,
+       so pulling a cable never buys a second attempt. The interview then
+       holds on the 'device' screen until a working camera and microphone are
+       back, and only then shows the next question. HR sees both the loss and
+       how long the pause lasted.
+
+       deviceLost: '' | 'camera' | 'microphone' | 'permission'. */
+    deviceLost = '';
+    deviceLostWhileRecording = false;
+    /* The microphone is connected but muted (hardware switch, OS setting).
+       Not a pause - it may come straight back - just a warning. */
+    micMuted = false;
+    /* Camera or microphone access is already blocked for this site, known
+       before Grant Access is pressed, so the page can say how to unblock it
+       instead of offering a button that silently does nothing. */
+    permissionBlocked = false;
+    private deviceLostAt = 0;
+    private watchedStream: any = null;
+    private deviceChangeHandler: any = null;
+    private permissionStatuses: any[] = [];
+    private deviceWatchOn = false;
 
     token = '';
     access: ScreeningRoomAccess = null;
@@ -149,6 +252,10 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                 /* The company's colours, before anything is painted. */
                 applyScreeningTheme(this.host, 'air', access.Theme);
 
+                /* Scenario 5 at the start: say how to unblock the camera
+                   before the candidate presses a button that cannot work. */
+                this.checkPermissionBlocked();
+
                 this.questions = access.Questions || [];
 
                 if (this.questions.length === 0) {
@@ -164,27 +271,52 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                    there is nothing to resume, and GetProgress would be
                    refused for exactly that reason - a failed call whose
                    failure means nothing is wrong. */
+                /* Listening from the moment the page opens, not only once
+                   this tab has started: a tab still on the consent screen
+                   must hear that another tab has just begun the interview. */
+                this.openChannel(access.AttemptId);
+
                 if (!access.HasStarted) {
-                    this.state = 'consent';
+                    if (!this.pendingResume) { this.state = 'consent'; }
                     return;
                 }
 
-                this.api.getProgress(this.token, access.AttemptId).subscribe(
-                    progress => {
-                        if (progress && progress.AnsweredCount > 0) {
-                            this.answeredIds = (progress.Answers || [])
-                                .map(a => a.AttemptQuestionId)
-                                .filter(id => !!id);
-                            this.currentIndex = this.firstUnansweredIndex();
-                            this.notice = 'Welcome back — we picked up where you left off.';
-                        }
-                        this.state = 'consent';
-                    },
-                    () => { this.state = 'consent'; });
+                /* THE NEWEST PAGE WINS, WITHOUT BEING ASKED TO.
+                   This page used to ask the server first whether another copy
+                   was still open, and stop at "open somewhere else" if so. But
+                   the server cannot tell a page that is still open from one
+                   that was closed seconds ago - a closed browser still counted
+                   for half a minute - so a candidate coming back after closing
+                   their browser was told the interview was open elsewhere.
+
+                   Now the page that was opened most recently simply carries
+                   on. Pressing START claims the interview, and any older copy
+                   still open is the one told to stop, with the choice to
+                   switch back to itself. */
+                this.loadResume();
             },
             err => {
                 this.fail(this.messageFrom(err, 'This interview link is not valid. Please contact HR.'));
             });
+    }
+
+    /* Resume rather than restart: if answers already exist the applicant is
+       reconnecting after a drop, and goes to the first unanswered question. */
+    private loadResume() {
+        this.api.getProgress(this.token, this.access.AttemptId).subscribe(
+            progress => {
+                /* Another tab may have spoken up while this was in flight. */
+                if (this.pendingResume) { return; }
+                if (progress && progress.AnsweredCount > 0) {
+                    this.answeredIds = (progress.Answers || [])
+                        .map(a => a.AttemptQuestionId)
+                        .filter(id => !!id);
+                    this.currentIndex = this.firstUnansweredIndex();
+                    this.notice = 'Welcome back — we picked up where you left off.';
+                }
+                this.state = 'consent';
+            },
+            () => { if (!this.pendingResume) { this.state = 'consent'; } });
     }
 
     /* Attaches the camera stream to the <video> once that element exists.
@@ -206,6 +338,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.stopMicMeter();
         this.stopObservers();
         this.releaseCamera();
+        this.stopGuards();
     }
 
     /* ---- camera ----------------------------------------------------------- */
@@ -245,6 +378,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                     this.mediaStream = stream;
                     this.streamAttached = false;
                     this.errorMsg = '';
+                    this.permissionBlocked = false;
+                    this.watchStream(stream);
                     this.listDevices();
 
                     /* Switching device rebuilds the stream, so the old meter
@@ -405,12 +540,260 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     }
 
     private releaseCamera() {
+        /* Stopping our own tracks fires no 'ended', but the stream is
+           forgotten first anyway, so nothing from it is acted on. */
+        this.watchedStream = null;
+        this.micMuted = false;
         if (this.mediaStream && this.mediaStream.getTracks) {
             var tracks = this.mediaStream.getTracks();
             for (var i = 0; i < tracks.length; i++) { tracks[i].stop(); }
         }
         this.mediaStream = null;
         this.streamAttached = false;
+    }
+
+    /* ---- losing the camera or microphone ---------------------------------- */
+
+    /* Listens to the stream's own tracks. 'ended' is the browser saying the
+       device is gone - unplugged, or permission withdrawn. 'mute' is the
+       microphone still there but silenced. Events from a stream that has
+       since been replaced are ignored. */
+    private watchStream(stream: any) {
+        this.watchedStream = stream;
+        this.micMuted = false;
+        if (!stream || !stream.getTracks) { return; }
+
+        var self = this;
+        var tracks = stream.getTracks();
+        for (var i = 0; i < tracks.length; i++) {
+            (function (track: any) {
+                track.addEventListener('ended', function () {
+                    if (self.watchedStream !== stream) { return; }
+                    self.zone.run(function () {
+                        self.onTrackEnded(track.kind === 'video' ? 'camera' : 'microphone');
+                    });
+                });
+                if (track.kind === 'audio') {
+                    track.addEventListener('mute', function () {
+                        if (self.watchedStream !== stream) { return; }
+                        self.zone.run(function () { self.micMuted = true; });
+                    });
+                    track.addEventListener('unmute', function () {
+                        if (self.watchedStream !== stream) { return; }
+                        self.zone.run(function () { self.micMuted = false; });
+                    });
+                    if (track.muted) { self.micMuted = true; }
+                }
+            })(tracks[i]);
+        }
+    }
+
+    private onTrackEnded(kind: string) {
+        /* Before the interview, or while already on the device screen: just
+           drop the dead stream. The camera veil (or the device screen) asks
+           for it again, and the message says why. */
+        if (!this.interviewRunning || this.state === 'device') {
+            this.releaseCamera();
+            this.stopMicMeter();
+            this.errorMsg = kind === 'camera'
+                ? 'Your camera was disconnected. Reconnect it, then try again.'
+                : 'Your microphone was disconnected. Reconnect it, then try again.';
+            return;
+        }
+
+        this.onDeviceLost(kind);
+
+        /* Withdrawing permission also ends the tracks, and looks exactly like
+           an unplug from here. The permission itself says which it was, and
+           the two need different instructions. */
+        var self = this;
+        this.queryPermissionDenied().then(function (denied) {
+            if (denied && self.deviceLost) { self.zone.run(function () { self.deviceLost = 'permission'; }); }
+        });
+    }
+
+    /* The device is gone mid-interview. Mid-answer, the recording stops and
+       is kept as the answer (the recorder's onstop uploads it as usual);
+       the next question waits behind the device screen (goReadyOrDevice). */
+    private onDeviceLost(kind: string) {
+        if (this.deviceLost) { return; }
+
+        var wasRecording = this.state === 'recording';
+        var q = this.currentQuestion;
+
+        this.deviceLost = kind;
+        this.deviceLostAt = Date.now();
+        this.deviceLostWhileRecording = wasRecording;
+        this.cancelLeadIn();
+
+        this.api.reportDeviceIssue(this.token, this.access.AttemptId, {
+            attemptQuestionId: q ? q.AttemptQuestionId : 0,
+            kind: kind,
+            restored: false,
+            whileRecording: wasRecording,
+            secondsIntoAnswer: wasRecording ? Math.round((Date.now() - this.startedAt) / 1000) : 0,
+            pausedSeconds: 0
+        }).subscribe(() => { }, err => { if (this.isSuperseded(err)) { this.supersede(); } });
+
+        if (wasRecording) {
+            this.stopRecording();
+        } else if (this.state === 'ready') {
+            this.enterDevicePause();
+        }
+        /* 'uploading' and 'offline' carry on: the answer in hand is still
+           delivered, and the pause follows once it is stored. */
+    }
+
+    private enterDevicePause() {
+        this.cancelLeadIn();
+        this.stopObservers();
+        this.releaseCamera();
+        this.stopMicMeter();
+        /* The level meter has to prove the NEW microphone, not remember the
+           old one from the device test. */
+        this.micSeenSound = false;
+        this.errorMsg = '';
+        this.state = 'device';
+        this.listDevices();
+    }
+
+    /* The device screen's button. Straight from a click, because a revoked
+       permission can only be asked for again inside one (see grantAccess).
+       A device picked earlier that has since gone is not insisted on. */
+    reconnectDevice() {
+        this.errorMsg = '';
+        this.releaseCamera();
+        this.stopMicMeter();
+        var cam = this.hasDevice(this.cameras, this.selectedCameraId) ? this.selectedCameraId : null;
+        var mic = this.hasDevice(this.mics, this.selectedMicId) ? this.selectedMicId : null;
+        if (!cam) { this.selectedCameraId = ''; }
+        if (!mic) { this.selectedMicId = ''; }
+        this.openStream(cam, mic);
+    }
+
+    private hasDevice(list: any[], id: string): boolean {
+        if (!id) { return false; }
+        for (var i = 0; i < list.length; i++) { if (list[i].deviceId === id) { return true; } }
+        return false;
+    }
+
+    /* A camera and a microphone that are both actually live. */
+    get deviceWorking(): boolean {
+        if (!this.mediaStream || !this.mediaStream.getTracks) { return false; }
+        var tracks = this.mediaStream.getTracks();
+        var video = false, audio = false;
+        for (var i = 0; i < tracks.length; i++) {
+            if (tracks[i].readyState !== 'live') { continue; }
+            if (tracks[i].kind === 'video') { video = true; }
+            if (tracks[i].kind === 'audio') { audio = true; }
+        }
+        return video && audio;
+    }
+
+    /* Back to the interview, on the NEXT question - the interrupted one was
+       kept as answered. The question waits behind its START button rather
+       than a countdown: someone who has just been fixing a cable should not
+       be dropped straight into a recording. */
+    resumeAfterDevice() {
+        if (!this.deviceWorking || this.state !== 'device') { return; }
+
+        var paused = Math.max(0, Math.round((Date.now() - this.deviceLostAt) / 1000));
+        var q = this.currentQuestion;
+        this.api.reportDeviceIssue(this.token, this.access.AttemptId, {
+            attemptQuestionId: q ? q.AttemptQuestionId : 0,
+            kind: this.deviceLost,
+            restored: true,
+            whileRecording: false,
+            secondsIntoAnswer: 0,
+            pausedSeconds: paused
+        }).subscribe(() => { }, err => { if (this.isSuperseded(err)) { this.supersede(); } });
+
+        this.deviceLost = '';
+        this.deviceLostWhileRecording = false;
+        this.stopMicMeter();
+        this.errorMsg = '';
+        this.notice = '';
+
+        /* Off the device screen and straight into a dropped connection is
+           still a dropped connection. */
+        if (!navigator.onLine) { this.goOffline(); return; }
+        this.state = 'ready';
+    }
+
+    get deviceTitle(): string {
+        if (this.deviceLost === 'permission') { return 'Camera or microphone access was turned off'; }
+        if (this.deviceLost === 'microphone') { return 'Your microphone was disconnected'; }
+        return 'Your camera was disconnected';
+    }
+
+    /* Whether the browser already says camera or microphone is blocked for
+       this site. Resolves false wherever it cannot tell - Firefox and older
+       Safari do not answer for camera or microphone. */
+    private queryPermissionDenied(): Promise<boolean> {
+        var nav: any = navigator;
+        if (!nav.permissions || !nav.permissions.query) { return Promise.resolve(false); }
+        var ask = function (name: string): Promise<boolean> {
+            return nav.permissions.query({ name: name }).then(
+                function (s: any) { return !!s && s.state === 'denied'; },
+                function () { return false; });
+        };
+        return Promise.all([ask('camera'), ask('microphone')]).then(
+            function (r: boolean[]) { return r[0] || r[1]; },
+            function () { return false; });
+    }
+
+    /* Before the camera is asked for: is it already blocked? */
+    private checkPermissionBlocked() {
+        var self = this;
+        this.queryPermissionDenied().then(function (denied) {
+            self.zone.run(function () { self.permissionBlocked = denied && !self.mediaStream; });
+        });
+    }
+
+    /* While the interview runs: device plugged in or out (refreshes the
+       pickers), and the permission itself changing. Chrome also ends the
+       tracks when permission is withdrawn; whichever arrives first starts
+       the pause, and the permission wording wins. */
+    private startDeviceWatch() {
+        this.stopDeviceWatch();
+        this.deviceWatchOn = true;
+        var self = this;
+        var nav: any = navigator;
+
+        if (nav.mediaDevices && nav.mediaDevices.addEventListener) {
+            this.deviceChangeHandler = function () { self.zone.run(function () { self.listDevices(); }); };
+            nav.mediaDevices.addEventListener('devicechange', this.deviceChangeHandler);
+        }
+
+        if (nav.permissions && nav.permissions.query) {
+            ['camera', 'microphone'].forEach(function (name) {
+                nav.permissions.query({ name: name }).then(function (status: any) {
+                    /* The answer can arrive after the watch was stopped. */
+                    if (!status || !self.deviceWatchOn) { return; }
+                    status.onchange = function () {
+                        if (status.state !== 'denied') { return; }
+                        self.zone.run(function () {
+                            if (self.deviceLost) { self.deviceLost = 'permission'; return; }
+                            if (self.interviewRunning && self.state !== 'device') { self.onDeviceLost('permission'); }
+                        });
+                    };
+                    self.permissionStatuses.push(status);
+                }, function () { /* not answerable in this browser */ });
+            });
+        }
+    }
+
+    private stopDeviceWatch() {
+        this.deviceWatchOn = false;
+        var nav: any = navigator;
+        if (this.deviceChangeHandler && nav.mediaDevices && nav.mediaDevices.removeEventListener) {
+            nav.mediaDevices.removeEventListener('devicechange', this.deviceChangeHandler);
+        }
+        this.deviceChangeHandler = null;
+        for (var i = 0; i < this.permissionStatuses.length; i++) {
+            try { this.permissionStatuses[i].onchange = null; } catch (e) { /* gone */ }
+        }
+        this.permissionStatuses = [];
     }
 
     /* ---- starting ---------------------------------------------------------- */
@@ -435,11 +818,207 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
            it has to come FIRST, because every other call in this room is
            refused unless the attempt is already InProgress. */
         this.api.startInterview(this.token, attemptId).subscribe(
-            function () { self.recordConsents(attemptId); },
+            function () { self.claimSession(attemptId); },
             function (err) { self.fail(self.messageFrom(err, 'The interview could not be started.')); });
     }
 
+    /* ---- one active tab, and tab switching -------------------------------- */
+
+    /* Before consent is recorded, because recording consent is a write and
+       writes from a tab that does not hold the interview are refused. On a
+       resume this is also the moment this tab takes over from any other. */
+    private claimSession(attemptId: number) {
+        this.api.claimRoomSession(this.token, attemptId).subscribe(
+            () => {
+                this.startGuards(attemptId);
+                this.recordConsents(attemptId);
+            },
+            err => {
+                /* 404: an API from before the one-tab rule. The interview must
+                   still work, so carry on unguarded rather than stop dead -
+                   which is exactly what happened when this was a hard fail. */
+                if (err && err.status === 404) {
+                    this.recordConsents(attemptId);
+                    return;
+                }
+                this.fail(this.messageFrom(err, 'The interview could not be opened here.'));
+            });
+    }
+
+    /* Same-browser tabs talk to each other directly, which is instant.
+       Opened as soon as the page has the interview, so that:
+         - a tab still on the consent screen hears when another tab starts;
+         - a newly opened tab can ask "is anyone running this?" (hello) and
+           a tab that is running it answers (claimed).
+       Absent on old Safari; the server check and heartbeat cover that. */
+    private openChannel(attemptId: number) {
+        var BC = (window as any).BroadcastChannel;
+        if (!BC || this.channel) { return; }
+
+        var self = this;
+        try {
+            this.channel = new BC('ai-screening-room-' + attemptId);
+            this.channel.onmessage = function (e: any) {
+                var msg = e && e.data;
+                if (!msg || msg.session === self.api.roomSessionId) { return; }
+
+                /* Only "claimed" is acted on. A newly opened page no longer
+                   asks who is running the interview (it used to, and the
+                   answer stopped it dead): it carries on, and the older page
+                   hears about it here when the new one starts. */
+                if (msg.type === 'claimed') {
+                    self.zone.run(function () { self.onClaimedElsewhere(); });
+                }
+            };
+        } catch (e) { this.channel = null; }
+    }
+
+    /* Another tab in this browser is (now) running the interview. If this tab
+       was running it, it has been replaced. If it had not started yet, it is
+       told before it asks for the camera - and can still choose to continue
+       here, which takes the interview over in the normal way. */
+    private onClaimedElsewhere() {
+        if (this.holdsSession) { this.supersede(); return; }
+        if (this.state === 'consent' || this.state === 'loading') {
+            if (this.state === 'consent') { this.releaseCamera(); this.stopMicMeter(); }
+            this.pendingResume = true;
+            this.state = 'superseded';
+        }
+    }
+
+    private startGuards(attemptId: number) {
+        this.stopHeartbeatAndVisibility();
+        var self = this;
+
+        this.holdsSession = true;
+        this.openChannel(attemptId);
+        if (this.channel) {
+            try { this.channel.postMessage({ type: 'claimed', session: this.api.roomSessionId }); } catch (e) { /* closed */ }
+        }
+
+        /* Covers another browser or device. A failed check is ignored: a
+           dropped connection is not a takeover, and the next write would be
+           refused anyway if it were. */
+        this.heartbeatHandle = setInterval(function () {
+            self.api.roomHeartbeat(self.token, attemptId).subscribe(
+                function (r) {
+                    if (r && r.Active === false) { self.zone.run(function () { self.supersede(); }); }
+                },
+                function () { /* offline or expired - not a takeover */ });
+        }, this.heartbeatMs);
+
+        this.visibilityHandler = function () {
+            self.zone.run(function () { self.onVisibilityChange(); });
+        };
+        document.addEventListener('visibilitychange', this.visibilityHandler);
+    }
+
+    private stopHeartbeatAndVisibility() {
+        if (this.heartbeatHandle) { clearInterval(this.heartbeatHandle); this.heartbeatHandle = null; }
+        if (this.visibilityHandler) {
+            document.removeEventListener('visibilitychange', this.visibilityHandler);
+            this.visibilityHandler = null;
+        }
+    }
+
+    private stopGuards() {
+        this.stopHeartbeatAndVisibility();
+        this.holdsSession = false;
+        if (this.channel) { try { this.channel.close(); } catch (e) { /* closed */ } this.channel = null; }
+        this.stopConnectionWatch();
+    }
+
+    /* Only while the interview is actually running: hiding the tab on the
+       consent screen or after submitting is nobody's business. */
+    private get interviewRunning(): boolean {
+        return this.state === 'ready' || this.state === 'recording' || this.state === 'uploading'
+            || this.state === 'offline' || this.state === 'device';
+    }
+
+    private onVisibilityChange() {
+        if (document.hidden) {
+            if (!this.interviewRunning) { return; }
+            this.hiddenAt = Date.now();
+            this.hiddenWhileRecording = this.state === 'recording';
+            this.hiddenQuestionId = this.currentQuestion ? this.currentQuestion.AttemptQuestionId : 0;
+            return;
+        }
+
+        if (!this.hiddenAt) { return; }
+        var away = Math.round((Date.now() - this.hiddenAt) / 1000);
+        this.hiddenAt = 0;
+
+        /* Under a second is a flicker - a notification, the OS switcher -
+           not leaving the interview. */
+        if (away < 1 || !this.interviewRunning) { return; }
+
+        this.tabSwitchCount++;
+        this.tabWarning = this.tabSwitchCount === 1
+            ? 'You left the interview page. Please stay on this page until you finish — this has been noted for the hiring team.'
+            : 'You left the interview page again (' + this.tabSwitchCount + ' times). Each time is shared with the hiring team.';
+
+        /* Fire and forget, like the metrics: losing this report must never
+           cost the candidate their interview. A takeover is the exception. */
+        this.api.reportTabSwitch(this.token, this.access.AttemptId, this.hiddenQuestionId,
+                                 away, this.hiddenWhileRecording).subscribe(
+            () => { },
+            err => { if (this.isSuperseded(err)) { this.supersede(); } });
+    }
+
+    private isSuperseded(err: any): boolean {
+        return !!err && err.status === 409 && !!err.error && err.error.code === 'SessionSuperseded';
+    }
+
+    /* Another tab or device has the interview now. Stop everything here,
+       without uploading what was being recorded, and say so plainly. */
+    private supersede() {
+        if (this.state === 'superseded' || this.state === 'done') { return; }
+
+        this.discardRecording = true;
+        /* In-flight sends stop, but a pending answer stays in IndexedDB:
+           continuing here later reloads the page, which delivers it. */
+        this.abortTransfers();
+        this.pending = null;
+        this.pendingFinish = false;
+        this.deviceLost = '';
+        this.stopTicking();
+        this.cancelLeadIn();
+        this.stopMicMeter();
+        this.stopObservers();
+        if (this.recorder && this.state === 'recording') {
+            try { this.recorder.stop(); } catch (e) { /* already stopped */ }
+        }
+        this.releaseCamera();
+        this.stopGuards();
+        this.chunks = [];
+        this.errorMsg = '';
+        this.tabWarning = '';
+        this.pendingResume = false;
+        this.state = 'superseded';
+    }
+
+    /* A fresh page load is a fresh room session, and takes the interview
+       back through the normal resume path: camera, START, claim. */
+    continueHere() {
+        if (this.pendingResume) {
+            this.pendingResume = false;
+            this.notice = '';
+            if (this.access && this.access.HasStarted) {
+                this.state = 'loading';
+                this.loadResume();
+            } else {
+                this.state = 'consent';
+            }
+            return;
+        }
+        window.location.reload();
+    }
+
     private recordConsents(attemptId: number) {
+        /* From here on the interview is running, so a dropped connection
+           matters and leaving the page loses work. */
+        this.startConnectionWatch();
+
         /* One at a time rather than in parallel: the rows are append-only
            evidence and a failure part-way should leave a coherent trail. */
         this.api.recordConsent(this.token, attemptId, 'Terms', true, this.policyVersion).subscribe(
@@ -455,11 +1034,16 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                            for the whole sitting for nothing. */
                         this.stopMicMeter();
                         this.notice = '';
-                        this.state = 'ready';
+                        this.enterRoom();
                     },
-                    err => this.fail(this.messageFrom(err, 'Consent could not be recorded.')));
+                    err => this.consentFailed(err));
             },
-            err => this.fail(this.messageFrom(err, 'Consent could not be recorded.')));
+            err => this.consentFailed(err));
+    }
+
+    private consentFailed(err: any) {
+        if (this.isSuperseded(err)) { this.supersede(); return; }
+        this.fail(this.messageFrom(err, 'Consent could not be recorded.'));
     }
 
     /* ---- recording -------------------------------------------------------- */
@@ -501,17 +1085,55 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             }
         }
 
+        /* Each piece also goes to disk as it arrives, so a refresh or a
+           closed tab mid-answer still leaves the answer up to the last
+           second (pending-answers.ts). Writes are chained, so the pieces
+           land in order and after the clear-out of any earlier take. */
+        var mime = this.effectiveMime;
+        var chunkBase = {
+            key: pendingKey(this.access.AttemptId, q.AttemptQuestionId),
+            attemptId: this.access.AttemptId,
+            attemptQuestionId: q.AttemptQuestionId,
+            startedAt: Date.now(),
+            fileName: 'answer-' + q.AttemptQuestionId + this.extensionFor(mime),
+            mime: mime
+        };
+        var seq = 0;
+        this.chunkWrites = this.chunkWrites.then(function () { return clearRecordingChunks(chunkBase.key); });
+
         this.recorder.ondataavailable = (e: any) => {
-            if (e.data && e.data.size > 0) { this.chunks.push(e.data); }
+            if (!e.data || e.data.size <= 0) { return; }
+            this.chunks.push(e.data);
+            if (this.discardRecording) { return; }
+
+            var chunk: RecordingChunk = {
+                key: chunkBase.key, seq: seq++, attemptId: chunkBase.attemptId,
+                attemptQuestionId: chunkBase.attemptQuestionId, startedAt: chunkBase.startedAt,
+                fileName: chunkBase.fileName, mime: chunkBase.mime, data: e.data, at: Date.now()
+            };
+            this.chunkWrites = this.chunkWrites.then(function () { return appendRecordingChunk(chunk); });
         };
 
         /* Upload happens on stop, whether the applicant stopped early or the
            timer ran out - one path, so a timed-out answer is never lost. */
         this.recorder.onstop = () => {
-            this.zone.run(() => this.uploadCurrent());
+            /* A tab that has been taken over must not upload its half answer
+               on top of the tab that now holds the interview. */
+            if (this.discardRecording) { this.chunks = []; return; }
+            this.zone.run(() => {
+                /* The recorder can stop on its own - a browser stops it when
+                   a device it records from goes away - without passing
+                   through stopRecording. Tidy up here as well, so the
+                   countdown and observers never outlive the answer. */
+                this.stopTicking();
+                this.stopObservers();
+                this.silenceNotice = '';
+                this.uploadCurrent();
+            });
         };
 
-        this.recorder.start();
+        /* A piece every second rather than one at the end - see above. */
+        this.recorder.start(1000);
         this.startedAt = Date.now();
         this.state = 'recording';
 
@@ -695,27 +1317,329 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         var blob = new Blob(this.chunks, { type: mime });
         var fileName = 'answer-' + q.AttemptQuestionId + this.extensionFor(mime);
         this.chunks = [];
-        this.state = 'uploading';
 
-        this.api.uploadAnswer(this.token, this.access.AttemptId, q.AttemptQuestionId,
-                              seconds, blob, fileName).subscribe(
-            () => {
-                if (this.answeredIds.indexOf(q.AttemptQuestionId) < 0) {
-                    this.answeredIds.push(q.AttemptQuestionId);
+        /* Kept until the server confirms it - in memory, and on disk so that
+           closing the page does not lose it either. The disk write is not
+           waited for: it protects against a reload, and must never delay an
+           upload that is about to succeed anyway. */
+        this.pending = {
+            key: pendingKey(this.access.AttemptId, q.AttemptQuestionId),
+            attemptId: this.access.AttemptId,
+            attemptQuestionId: q.AttemptQuestionId,
+            seconds: seconds,
+            fileName: fileName,
+            blob: blob,
+            savedAt: Date.now()
+        };
+        /* After the last piece is written, because saving the whole answer
+           also clears its pieces away. */
+        var finished = this.pending;
+        this.saving = this.chunkWrites.then(function () { return savePendingAnswer(finished); });
+        this.chunkWrites = this.saving;
+
+        this.state = 'uploading';
+        this.sendPending();
+    }
+
+    /* Sends the pending answer. Called for a fresh answer, for each retry
+       while offline, and for answers left over from an earlier page load. */
+    private sendPending() {
+        var p = this.pending;
+        if (!p || this.uploadSub) { return; }
+
+        if (!navigator.onLine) { this.goOffline(); return; }
+
+        /* A retry from the offline screen stays on it, with its progress
+           shown there, rather than flicking back to the question panel each
+           time a connection is tried. */
+        if (this.state !== 'offline') { this.state = 'uploading'; }
+        this.uploadPercent = 0;
+        this.lastProgressAt = Date.now();
+        this.startWatchdog();
+
+        this.uploadSub = this.api.uploadAnswer(this.token, p.attemptId, p.attemptQuestionId,
+                                               p.seconds, p.blob, p.fileName).subscribe(
+            (ev: any) => {
+                if (ev.type === HttpEventType.UploadProgress) {
+                    this.lastProgressAt = Date.now();
+                    if (ev.total) { this.uploadPercent = Math.round(ev.loaded / ev.total * 100); }
+                } else if (ev.type === HttpEventType.Response) {
+                    this.uploadSub = null;
+                    this.stopWatchdog();
+                    this.onPendingStored(p);
                 }
-                /* Only once the answer is safely stored. Metrics for a
-                   recording that never arrived would describe nothing. */
-                this.sendMetrics(q.AttemptQuestionId);
-                this.advance();
             },
             err => {
-                /* Back to 'ready' on the SAME question, not forward: the answer
-                   did not reach the server, so moving on would silently drop
-                   it. Re-recording is allowed - the newest take counts. */
+                this.uploadSub = null;
+                this.stopWatchdog();
+                if (this.isSuperseded(err)) { this.supersede(); return; }
+
+                /* The connection, not the answer: keep it and wait. */
+                if (this.isNetworkError(err)) { this.goOffline(); return; }
+
+                /* Refused for a reason retrying will not fix - an expired
+                   link, a rejected file. Back to 'ready' on the SAME question,
+                   not forward: the answer did not reach the server, so moving
+                   on would silently drop it. Re-recording is allowed - the
+                   newest take counts. */
+                this.pending = null;
+                this.saving.then(function () { deletePendingAnswer(p.key); });
+                this.stopRetry();
                 this.state = 'ready';
                 this.errorMsg = this.messageFrom(err,
                     'That answer could not be uploaded. Please record it again.');
             });
+    }
+
+    /* The server has the answer. Only now is the next question shown. */
+    private onPendingStored(p: PendingAnswer) {
+        /* After the disk write, not alongside it: a quick upload can finish
+           before the write does, and deleting first would leave the copy. */
+        this.saving.then(function () { deletePendingAnswer(p.key); });
+        this.pending = null;
+        this.uploadPercent = 0;
+        this.errorMsg = '';
+        if (this.answeredIds.indexOf(p.attemptQuestionId) < 0) {
+            this.answeredIds.push(p.attemptQuestionId);
+        }
+
+        if (this.deliveringLeftovers) {
+            this.leftoversDelivered++;
+            this.deliverNextLeftover();
+            return;
+        }
+
+        this.stopRetry();
+        /* Only once the answer is safely stored. Metrics for a recording
+           that never arrived would describe nothing. */
+        this.sendMetrics(p.attemptQuestionId);
+        this.advance();
+    }
+
+    /* ---- losing the connection --------------------------------------------- */
+
+    /* Only failures that mean "could not get through": no response at all,
+       a timeout, or a gateway in front of the API that could not reach it.
+       A 500 is the API answering, and retrying it forever would trap the
+       candidate on the offline screen for a fault they cannot fix. */
+    private isNetworkError(err: any): boolean {
+        if (!navigator.onLine) { return true; }
+        var status = err ? err.status : 0;
+        return status === 0 || status === 408 || status === 502 || status === 503 || status === 504;
+    }
+
+    /* Holds the interview where it is until the connection is back. Nothing
+       moves on from here except a successful send. */
+    private goOffline() {
+        this.cancelLeadIn();
+        this.errorMsg = '';
+        this.state = 'offline';
+        this.startRetry();
+    }
+
+    private startRetry() {
+        if (this.retryHandle) { return; }
+        var self = this;
+        this.retryHandle = setInterval(function () {
+            self.zone.run(function () { self.retryNow(); });
+        }, this.retryMs);
+    }
+
+    private stopRetry() {
+        if (this.retryHandle) { clearInterval(this.retryHandle); this.retryHandle = null; }
+    }
+
+    /* For the offline screen. */
+    get isSending(): boolean { return !!this.uploadSub || !!this.finishSub; }
+    get hasPendingAnswer(): boolean { return !!this.pending; }
+    get isPendingFinish(): boolean { return this.pendingFinish && !this.pending; }
+    get pendingQuestionNumber(): number {
+        if (!this.pending) { return 0; }
+        for (var i = 0; i < this.questions.length; i++) {
+            if (this.questions[i].AttemptQuestionId === this.pending.attemptQuestionId) { return i + 1; }
+        }
+        return 0;
+    }
+
+    /* The offline screen's button: the same attempt the timer makes, now. */
+    tryAgainNow() { this.retryNow(); }
+
+    /* One attempt to get going again, if nothing is already in flight. */
+    private retryNow() {
+        if (this.state !== 'offline' || this.uploadSub || this.finishSub) { return; }
+        if (!navigator.onLine) { return; }
+
+        if (this.pending) { this.sendPending(); return; }
+        if (this.pendingFinish) { this.finish(); return; }
+
+        /* Nothing was owed - the connection dropped between questions.
+           Carry on from where the interview was. */
+        this.stopRetry();
+        if (this.deliveringLeftovers) { this.deliverNextLeftover(); return; }
+        this.goReadyOrDevice(true);
+    }
+
+    /* Watches the browser's own view of the connection while the interview
+       runs, and warns before the page is closed or reloaded. */
+    private startConnectionWatch() {
+        this.stopConnectionWatch();
+        var self = this;
+        this.networkDown = !navigator.onLine;
+
+        this.offlineHandler = function () { self.zone.run(function () { self.onBrowserOffline(); }); };
+        this.onlineHandler = function () { self.zone.run(function () { self.onBrowserOnline(); }); };
+        window.addEventListener('offline', this.offlineHandler);
+        window.addEventListener('online', this.onlineHandler);
+
+        /* The browser shows its own generic wording; ours is on the screen.
+           Only while something would actually be lost. */
+        this.beforeUnloadHandler = function (e: any) {
+            if (!self.interviewRunning && !self.pending && !self.pendingFinish) { return undefined; }
+            var msg = 'Your interview is still in progress. If you leave now, it may not be saved.';
+            e.preventDefault();
+            e.returnValue = msg;
+            return msg;
+        };
+        window.addEventListener('beforeunload', this.beforeUnloadHandler);
+
+        /* If they reload anyway, the reloaded page continues as this tab
+           rather than arriving as a second one (see roomSessionId). */
+        /* And whether it is a reload or a close, the server is told this page
+           is gone, so the next page to open the interview resumes it rather
+           than being counted as a second copy. */
+        this.pageHideHandler = function () {
+            if (!self.holdsSession) { return; }
+            self.api.handOffRoomSession();
+            self.api.leaveRoomSession(self.token, self.access.AttemptId);
+        };
+        window.addEventListener('pagehide', this.pageHideHandler);
+
+        this.startDeviceWatch();
+    }
+
+    private stopConnectionWatch() {
+        if (this.offlineHandler) { window.removeEventListener('offline', this.offlineHandler); this.offlineHandler = null; }
+        if (this.onlineHandler) { window.removeEventListener('online', this.onlineHandler); this.onlineHandler = null; }
+        if (this.beforeUnloadHandler) {
+            window.removeEventListener('beforeunload', this.beforeUnloadHandler);
+            this.beforeUnloadHandler = null;
+        }
+        if (this.pageHideHandler) { window.removeEventListener('pagehide', this.pageHideHandler); this.pageHideHandler = null; }
+        this.stopDeviceWatch();
+        this.abortTransfers();
+        this.stopRetry();
+        this.networkDown = false;
+    }
+
+    private onBrowserOffline() {
+        this.networkDown = true;
+
+        /* A send in flight will not finish now. Stopping it here moves to the
+           offline screen at once, rather than after a long network timeout. */
+        if (this.uploadSub || this.finishSub) {
+            this.abortTransfers();
+            this.goOffline();
+            return;
+        }
+
+        /* Between questions: hold here rather than open the next one. While
+           recording nothing changes - the answer records locally and the
+           banner says so; it is sent once they finish. */
+        if (this.state === 'ready' || this.state === 'uploading') { this.goOffline(); }
+    }
+
+    private onBrowserOnline() {
+        this.networkDown = false;
+        this.retryNow();
+    }
+
+    /* A connection that drops without the browser noticing - wifi still up,
+       no route out - leaves an upload hanging with no error for minutes.
+       No progress for stallMs and it is treated as lost. Retrying after a
+       false alarm only uploads the answer twice; the newest copy counts. */
+    private startWatchdog() {
+        this.stopWatchdog();
+        var self = this;
+        this.watchdogHandle = setInterval(function () {
+            if (!self.uploadSub || Date.now() - self.lastProgressAt < self.stallMs) { return; }
+            self.zone.run(function () {
+                self.abortTransfers();
+                self.goOffline();
+            });
+        }, 5000);
+    }
+
+    private stopWatchdog() {
+        if (this.watchdogHandle) { clearInterval(this.watchdogHandle); this.watchdogHandle = null; }
+    }
+
+    private abortTransfers() {
+        this.stopWatchdog();
+        if (this.uploadSub) { try { this.uploadSub.unsubscribe(); } catch (e) { /* done */ } this.uploadSub = null; }
+        if (this.finishSub) { try { this.finishSub.unsubscribe(); } catch (e) { /* done */ } this.finishSub = null; }
+    }
+
+    /* ---- answers left from an earlier page load ---------------------------- */
+
+    /* The candidate closed or reloaded the page while an answer was waiting
+       for the connection. It is still on disk: deliver it before showing the
+       next question, exactly as if the page had never closed. */
+    private enterRoom() {
+        var self = this;
+        loadPendingAnswers(this.access.AttemptId).then(function (list) {
+            self.zone.run(function () {
+                var known: { [id: number]: boolean } = {};
+                for (var i = 0; i < self.questions.length; i++) { known[self.questions[i].AttemptQuestionId] = true; }
+
+                self.leftovers = [];
+                for (var j = 0; j < list.length; j++) {
+                    var a = list[j];
+                    /* Already on the server - its reply was lost, or a later
+                       take replaced it - or no longer a question here. */
+                    if (!known[a.attemptQuestionId] || self.answeredIds.indexOf(a.attemptQuestionId) >= 0) {
+                        deletePendingAnswer(a.key);
+                    } else {
+                        self.leftovers.push(a);
+                    }
+                }
+
+                self.deliveringLeftovers = self.leftovers.length > 0;
+                self.leftoversDelivered = 0;
+                self.leftoversInterrupted = 0;
+                self.deliverNextLeftover();
+            });
+        });
+    }
+
+    private deliverNextLeftover() {
+        var next = this.leftovers.shift();
+        if (next) {
+            this.pending = next;
+            if (next.interrupted) { this.leftoversInterrupted++; }
+            this.notice = next.interrupted
+                ? 'Saving the answer you were recording when the page was reloaded…'
+                : 'Saving an answer you recorded before the page was closed…';
+            if (this.state !== 'offline') { this.state = 'uploading'; }
+            this.sendPending();
+            return;
+        }
+
+        this.deliveringLeftovers = false;
+        this.stopRetry();
+        /* A reload mid-answer counts as finishing that answer: what was
+           recorded up to then is submitted and the interview moves on to the
+           next question, as the room's resume path always does. */
+        this.notice = this.leftoversInterrupted > 0
+            ? 'The page was reloaded while you were answering. What you had recorded has been saved as your answer, and you can carry on with the next question.'
+            : this.leftoversDelivered > 0
+                ? 'Your earlier answer has been saved. You can carry on.'
+                : '';
+
+        this.currentIndex = this.firstUnansweredIndex();
+        /* Every question already answered: the only thing left is to submit,
+           which they would otherwise have to find a link for. */
+        if (this.currentIndex < 0) { this.currentIndex = this.questions.length - 1; this.finish(); return; }
+        this.goReadyOrDevice(false);
     }
 
     private advance() {
@@ -723,8 +1647,17 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         if (next < 0) { this.finish(); return; }
         this.currentIndex = next;
         this.notice = '';
+        this.goReadyOrDevice(true);
+    }
+
+    /* Every way back to a question comes through here, so a camera or
+       microphone that was lost while an answer was uploading - or while the
+       room waited for the connection - holds the interview on the device
+       screen instead of opening a question nobody can be seen answering. */
+    private goReadyOrDevice(leadIn: boolean) {
+        if (this.deviceLost) { this.enterDevicePause(); return; }
         this.state = 'ready';
-        this.beginLeadIn();
+        if (leadIn) { this.beginLeadIn(); }
     }
 
     /* After the first answer, the interview carries itself: the next
@@ -806,15 +1739,32 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     /* Submitting early is allowed. A partial sitting is kept and shown to HR as
        partial rather than discarded, and it still counts as Conducted - the
        applicant reached the end of their session. */
+    /* Submitting waits for the connection like an answer does. The server
+       treats a repeated submit as success, so a submit whose reply was lost
+       mid-drop can simply be sent again. */
     finish() {
+        if (this.finishSub || this.pending) { return; }
         this.cancelLeadIn();
-        this.state = 'loading';
-        this.api.completeInterview(this.token, this.access.AttemptId).subscribe(
+        this.pendingFinish = true;
+
+        if (!navigator.onLine) { this.goOffline(); return; }
+        if (this.state !== 'offline') { this.state = 'loading'; }
+
+        this.finishSub = this.api.completeInterview(this.token, this.access.AttemptId).subscribe(
             () => {
+                this.finishSub = null;
+                this.pendingFinish = false;
+                this.stopGuards();
                 this.releaseCamera();
+                this.notice = '';
                 this.state = 'done';
             },
             err => {
+                this.finishSub = null;
+                if (this.isSuperseded(err)) { this.supersede(); return; }
+                if (this.isNetworkError(err)) { this.goOffline(); return; }
+                this.pendingFinish = false;
+                this.stopRetry();
                 this.state = 'ready';
                 this.errorMsg = this.messageFrom(err, 'We could not submit your interview. Please try again.');
             });
@@ -826,6 +1776,9 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     /* ---- helpers ----------------------------------------------------------- */
 
     private fail(message: string) {
+        this.abortTransfers();
+        this.deviceLost = '';
+        this.stopGuards();
         this.stopTicking();
         this.cancelLeadIn();
         this.stopObservers();

@@ -15,11 +15,35 @@
       <p class="air-sub">{{ errorMsg }}</p>
     </div>
 
+    <!-- A failure after the interview loaded. Without this the page showed
+         the camera area and nothing else - no panel matches 'error' below -
+         so a failure looked like a button that did nothing. -->
+    <div *ngIf="state === 'error' && access" class="air-panel air-centre">
+      <h3 class="air-title">Something went wrong</h3>
+      <p class="air-sub">{{ errorMsg }}</p>
+      <button class="air-start air-start-on" (click)="continueHere()">TRY AGAIN</button>
+    </div>
+
     <!-- ============================================================
          The interview surface: video stage on top, controls beneath.
          Matches the prototype's Candidate View.
          ============================================================ -->
-    <div *ngIf="access && state !== 'done'" class="air-stack">
+    <!-- Another tab or device took this interview over. Nothing records
+         here any more; the camera has been released. Continuing here
+         reloads the page, which claims the interview back for this tab. -->
+    <div *ngIf="state === 'superseded'" class="air-panel air-centre">
+      <!-- Only ever shown to the OLDER page: the newest one to start the
+           interview always carries on, and this is the one it replaced. -->
+      <h3 class="air-title">Your interview moved to another tab or window</h3>
+      <p class="air-sub">
+        You started this interview in another tab or window, so it has been paused here.
+        Your answers so far are saved. Continue there, or switch back to this page —
+        the other one will then stop.
+      </p>
+      <button class="air-start air-start-on" (click)="continueHere()">SWITCH TO THIS PAGE</button>
+    </div>
+
+    <div *ngIf="access && state !== 'done' && state !== 'superseded' && state !== 'error'" class="air-stack">
 
       <!-- video stage -->
       <div class="air-stage">
@@ -33,9 +57,15 @@
              prompt for a getUserMedia call made inside the user-activation
              window of a real click, so it MUST hang off a button rather than
              fire on page load or after a network round trip. -->
-        <div *ngIf="!mediaStream" class="air-veil">
+        <div *ngIf="!mediaStream && state !== 'device'" class="air-veil">
           <div class="air-veil-inner">
             <p>Camera access is required.</p>
+            <!-- Already blocked for this site: the button alone would do
+                 nothing visible, so say how to unblock it first. -->
+            <p *ngIf="permissionBlocked" class="air-veil-help">
+              Camera or microphone access is blocked for this site. Click the camera icon at the
+              left of the address bar, choose <strong>Allow</strong>, then press Grant Access.
+            </p>
             <button class="air-grant" (click)="grantAccess()">Grant Access</button>
           </div>
         </div>
@@ -57,6 +87,113 @@
         <div *ngIf="state === 'recording' && silenceNotice" class="air-silence">
           {{ silenceNotice }}
         </div>
+
+        <!-- The connection dropped mid-answer. Recording needs no
+             connection, so the answer carries on; it is held and sent once
+             they finish and are back online. -->
+        <!-- Microphone connected but muted (switch or system setting). Not
+             a pause - it may come straight back - so a warning only. -->
+        <div *ngIf="micMuted && (state === 'recording' || state === 'ready')" class="air-offline-banner air-mic-banner">
+          We can't hear you — your microphone seems to be muted. Check its mute switch
+          or your computer's sound settings.
+        </div>
+
+        <div *ngIf="state === 'recording' && networkDown" class="air-offline-banner">
+          You're offline. Keep answering — your answer is being recorded on this device
+          and will be saved as soon as you reconnect. Please don't close this page.
+        </div>
+      </div>
+
+      <!-- ---- the camera or microphone was lost (scenarios 3, 4, 5) ----
+           The interrupted answer was kept as answered; the next question
+           appears only once a camera AND a microphone are working again. -->
+      <div *ngIf="state === 'device'" class="air-panel air-offline">
+        <h3 class="air-title-sm">{{ deviceTitle }}</h3>
+
+        <p class="air-sub-sm" *ngIf="deviceLost !== 'permission'">
+          Please reconnect it (or choose another one below), then press RECONNECT.
+        </p>
+        <p class="air-sub-sm" *ngIf="deviceLost === 'permission'">
+          Click the camera icon at the left of the address bar, choose <strong>Allow</strong>
+          for the camera and microphone, then press RECONNECT.
+        </p>
+
+        <div class="air-offline-keep">
+          <span *ngIf="deviceLostWhileRecording">
+            What you had recorded for that question has been saved as your answer.
+          </span>
+          Your answers so far are saved. The interview will continue with the next question
+          once your camera and microphone are working.
+        </div>
+
+        <div class="air-devicerow">
+          <label>Camera</label>
+          <select [(ngModel)]="selectedCameraId" name="deviceCameraId">
+            <option value="">Default camera</option>
+            <option *ngFor="let d of cameras" [value]="d.deviceId">{{ d.label || 'Camera' }}</option>
+          </select>
+          <span class="air-devicestate" [class.air-devicestate-ok]="deviceWorking">
+            {{ deviceWorking ? 'Working — preview above' : 'Not connected' }}
+          </span>
+        </div>
+        <div class="air-devicerow">
+          <label>Microphone</label>
+          <select [(ngModel)]="selectedMicId" name="deviceMicId">
+            <option value="">Default microphone</option>
+            <option *ngFor="let d of mics" [value]="d.deviceId">{{ d.label || 'Microphone' }}</option>
+          </select>
+          <span class="air-devicestate" [class.air-devicestate-ok]="micSeenSound && deviceWorking">
+            {{ deviceWorking ? (micSeenSound ? 'Sound detected' : 'Say something') : 'Not connected' }}
+          </span>
+        </div>
+        <div class="air-meter" *ngIf="mediaStream">
+          <i [style.width.%]="micLevel"></i>
+        </div>
+
+        <p class="air-offline-stay">
+          Please do not close this page.
+          <span *ngIf="access?.ExpiresAt">The interview closes at {{ access.ExpiresAt | date:'shortTime' }}.</span>
+        </p>
+
+        <div class="air-actions">
+          <button class="air-start" [class.air-start-on]="!deviceWorking" (click)="reconnectDevice()">RECONNECT</button>
+          <button class="air-start" [class.air-start-on]="deviceWorking" [disabled]="!deviceWorking"
+                  (click)="resumeAfterDevice()">CONTINUE INTERVIEW</button>
+        </div>
+      </div>
+
+      <!-- ---- the connection is down ----
+           Nothing moves on from here except a successful send: the next
+           question appears only once the answer is stored. -->
+      <div *ngIf="state === 'offline'" class="air-panel air-offline">
+        <h3 class="air-title-sm">You're offline</h3>
+        <p class="air-sub-sm">Please reconnect to the internet to continue your interview.</p>
+
+        <div class="air-offline-keep">
+          <span *ngIf="hasPendingAnswer">
+            Your answer<span *ngIf="pendingQuestionNumber"> to question {{ pendingQuestionNumber }}</span>
+            has been recorded and is saved on this device. It will upload automatically when
+            you're back online, and then the next question will appear.
+          </span>
+          <span *ngIf="isPendingFinish">
+            All your answers are saved. Your interview will be submitted automatically when
+            you're back online.
+          </span>
+          <span *ngIf="!hasPendingAnswer && !isPendingFinish">
+            Your answers so far are saved. The interview will continue when you're back online.
+          </span>
+        </div>
+
+        <p class="air-offline-stay">Please do not close or refresh this page.</p>
+
+        <div class="air-offline-status">
+          <div class="air-spinner air-spinner-sm"></div>
+          <span *ngIf="!isSending">Waiting for your connection…</span>
+          <span *ngIf="isSending && hasPendingAnswer">Uploading your answer… {{ uploadPercent }}%</span>
+          <span *ngIf="isSending && !hasPendingAnswer">Submitting your interview…</span>
+        </div>
+
+        <button class="air-start air-start-on" [disabled]="isSending" (click)="tryAgainNow()">TRY AGAIN NOW</button>
       </div>
 
       <!-- ---- before the interview starts ---- -->
@@ -172,6 +309,13 @@
           </label>
         </div>
 
+        <!-- Said before they start, so the warning during the interview is
+             never the first they hear of it. -->
+        <p class="air-rule">
+          Please stay on this page until you finish. Switching to another tab or window
+          during the interview is recorded and shared with the hiring team.
+        </p>
+
         <button class="air-start" [class.air-start-on]="canStart"
                 [disabled]="!canStart" (click)="beginInterview()">
           START AI INTERVIEW
@@ -185,6 +329,15 @@
           <span class="air-muted">{{ answeredCount }} answered</span>
         </div>
         <div class="air-bar"><i [style.width.%]="(answeredCount / totalCount) * 100"></i></div>
+
+        <div *ngIf="notice" class="air-note">{{ notice }}</div>
+
+        <!-- Shown on return from another tab. Stays until dismissed, so it
+             cannot be missed by someone glancing back mid-answer. -->
+        <div *ngIf="tabWarning" class="air-tabwarn">
+          <span>{{ tabWarning }}</span>
+          <a href="javascript:void(0)" (click)="tabWarning = ''">OK</a>
+        </div>
 
         <!-- The question itself appears only once the sitting is under way.
              Before that it would be readable for as long as the applicant
@@ -228,6 +381,7 @@
                so it says what is actually happening instead. -->
           <button *ngIf="state === 'uploading'" class="air-start" disabled>
             {{ isLastQuestion ? 'SUBMITTING YOUR INTERVIEW…' : 'STARTING NEXT QUESTION…' }}
+            <span *ngIf="uploadPercent > 0 && uploadPercent < 100">({{ uploadPercent }}%)</span>
           </button>
         </div>
 

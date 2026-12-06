@@ -756,8 +756,17 @@ export class MyJobsComponent implements OnInit {
         let getAppliedJobs = this._config.environment.baseUrl + Constants.GetAppliedJobs;
         this.http.post(getAppliedJobs, RequestObject, { headers: this.dataService.headers })
           .subscribe((response: any) => {
-             
+            console.log("Hi");
             this.appliedJobs = response.Data;
+            console.log("ShowAppStatusAtjobportal:", this.ShowAppStatusAtjobportal);
+
+            console.log(
+              "Applicant Status values:",
+              this.appliedJobs.map(job => job.ApplicantStatus)
+            );
+
+            console.log("HasApplicantStatusData:", this.HasApplicantStatusData);
+
 
               //console.log(response.Data);
               //console.log(this.appliedJobs);
