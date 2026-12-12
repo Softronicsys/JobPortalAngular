@@ -36,6 +36,11 @@ export interface PendingAnswer {
     fileName: string;
     blob: Blob;
     savedAt: number;
+    /* Names this upload on the server, so a page opened later carries on
+       with it instead of sending the recording twice. */
+    uploadId?: string;
+    /* How much of it the server has said it holds. */
+    sentBytes?: number;
     /* True when rebuilt from an answer cut short by a reload or a closed
        tab, rather than one the candidate finished. */
     interrupted?: boolean;

@@ -8,18 +8,16 @@
  * appearing in the corner is the one form of nudge they are least likely to
  * notice. A sound reaches them without asking them to look anywhere.
  *
- * A TONE, NOT A VOICE
- * A synthesised voice talking over an interview is intrusive in a way a
- * chime is not: it interrupts the applicant's train of thought, it lands in
- * the recording as a second speaker, and on a shared machine it announces to
- * the room that someone has gone quiet. Two short notes carry the same
- * message - "we are still waiting" - and stop mattering the moment they are
- * understood.
+ * A TONE, NOT THE INTERVIEWER'S VOICE
+ * Whatever is played during an answer can be heard in the recording. Two soft
+ * notes in a silence are harmless there; a spoken sentence is not. The chime
+ * gets their attention and the line on the screen says what it means.
  *
  * THE CUE MUST NOT COUNT AS SPEECH
  * It comes out of the speakers and goes straight back into the microphone,
  * which would read as the applicant answering: the silence run resets, and
- * the next prompt never fires. So measurement is suspended across the cue.
+ * the next prompt never fires. So measurement is suspended across the cue,
+ * and across anything the interviewer is saying - see hold().
  * Without this the feature appears to work and quietly alerts exactly once.
  *
  * SEPARATE FROM THE DEVICE-TEST METER
@@ -77,6 +75,7 @@ export class SpeechMonitor {
        See the header: our own voice must not be measured as theirs. */
     private muted = false;
     private mutedUntil = 0;
+    private held = false;
 
     /* One prompt per quiet stretch. Re-armed when speech resumes, so an
        applicant who goes quiet twice is prompted twice, but one who simply
@@ -127,7 +126,7 @@ export class SpeechMonitor {
         this.timer = setInterval(function () {
             if (!self.analyser) { return; }
 
-            if (self.muted || Date.now() < self.mutedUntil) { return; }
+            if (self.muted || self.held || Date.now() < self.mutedUntil) { return; }
 
             self.analyser.getByteTimeDomainData(buffer);
 
@@ -171,6 +170,14 @@ export class SpeechMonitor {
         }, SpeechMonitor.SampleMs);
 
         return true;
+    }
+
+    /* The interviewer is talking (true) or has finished (false). Nothing is
+       measured meanwhile, or for a moment afterwards while the room's echo
+       dies away. */
+    hold(on: boolean) {
+        if (this.held && !on) { this.mutedUntil = Math.max(this.mutedUntil, Date.now() + 900); }
+        this.held = on;
     }
 
     /* Stops sampling and hands back what was measured. Safe to call twice. */

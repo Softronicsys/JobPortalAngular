@@ -8,8 +8,10 @@ import {
     ScreeningQuestion,
     ScreeningTheme
 } from '@app/Service/ai-screening.service';
+import { GetCompanyParameter } from '@app/Service/CompanyParameter.service';
 import { applyScreeningTheme } from '../screening-theme';
 import { SpeechMonitor, playSilenceCue } from '../speech-monitor';
+import { InterviewerVoice, firstName } from '../interviewer-voice';
 import { PoseTracker } from '../pose-tracker';
 import { HttpEventType } from '@angular/common/http';
 import {
@@ -20,6 +22,15 @@ import {
 /* MediaRecorder is absent from the DOM typings shipped with TypeScript 2.7,
    which is what this project builds with. */
 declare var MediaRecorder: any;
+
+/* A random id in GUID form; crypto.randomUUID is too new for some browsers. */
+function newUploadId(): string {
+    var bytes = new Uint8Array(16);
+    (window.crypto || (window as any).msCrypto).getRandomValues(bytes);
+    var hex = '';
+    for (var i = 0; i < 16; i++) { hex += ('0' + bytes[i].toString(16)).slice(-2); }
+    return hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
+}
 
 /*
  * The AI screening interview room.
@@ -74,6 +85,19 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
        like any other once they finish. */
     networkDown = false;
     uploadPercent = 0;
+
+    /* A RECORDED ANSWER IS NEVER THROWN AWAY, AND NEVER ASKED FOR AGAIN.
+       Whatever the server says - too large, busy, broken - the answer stays
+       here and on disk and is sent again until it is stored. saveTrouble
+       marks the case where the connection is fine and the server is not, so
+       the screen does not claim the candidate is offline. */
+    saveTrouble = false;
+    /* Under 1 MB, the smallest default limit among common web servers, with
+       room for the form around it. Halved if a server refuses even that. */
+    private pieceBytes = 900 * 1024;
+    private readonly minPieceBytes = 32 * 1024;
+    /* The API has no piece-by-piece upload yet: send answers whole. */
+    private wholeUploads = false;
     /* What the room is waiting to deliver: an answer, the final submit, or
        neither (the connection dropped between questions - nothing is owed,
        but the interview must not carry on without a connection). */
@@ -173,6 +197,11 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     agreeConsent = false;
     private readonly policyVersion = 'v2';
 
+    /* Before the interview, on a screen too small to show the device check and
+       the consent together: which of the two is on show. Ignored on a larger
+       screen, where both are. */
+    setupStep = 1;
+
     /* devices */
     cameras: any[] = [];
     mics: any[] = [];
@@ -216,6 +245,25 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
        synthesis, which is the case on some Android builds. */
     silenceNotice = '';
 
+    /* THE INTERVIEWER'S VOICE.
+       Welcomes the candidate, reads each question and speaks the alerts. Two
+       rules hold throughout:
+         - A question is read BEFORE its recording and its clock start, so the
+           reading is never part of the answer and costs no answer time.
+         - Everything spoken is also on the screen, so nothing is lost with
+           the sound down, the voice off or a browser that cannot speak. */
+    voice = new InterviewerVoice((speaking) => {
+        this.speech.hold(speaking);
+        if (!speaking) { this.voiceEndedAt = Date.now(); }
+        this.zone.run(() => { this.voiceSpeaking = speaking; });
+    });
+    voiceSpeaking = false;
+    private voiceEndedAt = 0;
+    private welcomed = false;
+    /* The current question is being read out; recording has not started. */
+    asking = false;
+    private delayedLine: any = null;
+
     /* The lead-in before an auto-started answer, in seconds. 0 means no
        countdown is running. */
     autoStartIn = 0;
@@ -235,7 +283,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     constructor(private route: ActivatedRoute,
                 private api: AiScreeningService,
                 private zone: NgZone,
-                private host: ElementRef) { }
+                private host: ElementRef,
+                public company: GetCompanyParameter) { }
 
     ngOnInit() {
         this.token = this.route.snapshot.queryParams['token'] || '';
@@ -339,6 +388,113 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.stopObservers();
         this.releaseCamera();
         this.stopGuards();
+        this.hush();
+    }
+
+    /* ---- the interviewer's voice ------------------------------------------ */
+
+    /* Says a line that is not a question. Over a question being read, the
+       line goes first and the question starts again, so neither is lost.
+       During the countdown it is left to the screen: recording is seconds
+       away and would cut it off.
+
+       NEVER WHILE RECORDING. The voice comes out of the speakers and straight
+       back into the microphone, so HR would hear it over the answer, and a
+       browser's echo cancelling does not cover its speech engine. Everything
+       that can happen during an answer has its own alert on the screen. */
+    private announce(text: string) {
+        if (this.state === 'recording') { return; }
+        if (this.asking) { this.askQuestion(text); return; }
+        if (this.autoStartIn) { return; }
+        this.voice.say(text);
+    }
+
+    /* After a moment, and only if it is still true by then. */
+    private announceSoon(text: () => string, ms: number) {
+        clearTimeout(this.delayedLine);
+        this.delayedLine = setTimeout(() => {
+            var line = text();
+            if (line) { this.announce(line); }
+        }, ms);
+    }
+
+    private hush() {
+        clearTimeout(this.delayedLine);
+        this.voice.stop();
+    }
+
+    toggleVoice() {
+        this.voice.setEnabled(!this.voice.enabled);
+        if (this.voice.enabled) {
+            this.voice.prime();
+            if (this.state !== 'recording') { this.announce('The interviewer\'s voice is on.'); }
+            return;
+        }
+        clearTimeout(this.delayedLine);
+        /* Turned off half way through a question: they can read it. */
+        if (this.asking) { this.asking = false; this.beginLeadIn(); }
+    }
+
+    /* Once, when the camera first opens: the first moment a browser allows
+       sound, and they are looking at themselves on the screen. */
+    private welcome() {
+        if (this.welcomed || this.state !== 'consent') { return; }
+        this.welcomed = true;
+
+        var name = firstName(this.access.CandidateName);
+        var role = (this.access.RoleName || '').trim();
+        var n = this.totalCount;
+
+        if (this.access.HasStarted) {
+            this.announce('Welcome back' + (name ? ', ' + name : '') + '. '
+                + (this.answeredCount > 0
+                    ? 'You have answered ' + this.answeredCount + ' of ' + n + ' questions, and we will carry on from where you left off. '
+                    : '')
+                + 'Please check your camera and microphone. When you are ready, accept the consent and press Start AI Interview.');
+            return;
+        }
+        this.announce('Hello' + (name ? ', ' + name : '') + ', and welcome. I am your AI interviewer'
+            + (role ? ' for the ' + role + ' role' : '') + '. I will ask you '
+            + (n === 1 ? 'one question' : n + ' questions, one at a time') + '. '
+            + 'Please check your camera and microphone first. '
+            + 'When you are ready, accept the consent and press Start AI Interview.');
+    }
+
+    /* The button in front of the first question, and of the next one after an
+       interruption. */
+    startQuestion() {
+        this.voice.prime();
+        if (this.voice.on) { this.askQuestion(''); } else { this.startRecording(); }
+    }
+
+    /* Reads the current question, then counts down to the recording. The
+       question is on the screen throughout, with a button to begin sooner. */
+    private askQuestion(opening: string) {
+        this.cancelLeadIn();
+        if (!this.voice.on) { this.beginLeadIn(); return; }
+
+        var q = this.currentQuestion;
+        if (!q) { return; }
+
+        this.asking = true;
+        this.voice.say((opening ? opening + ' ' : '')
+            + (this.totalCount === 1 ? 'Here is your question. '
+                : this.isLastQuestion ? 'Here is the last question. '
+                : 'Question ' + (this.currentIndex + 1) + '. ')
+            /* Without its own full stop the next sentence would run into it. */
+            + (q.QuestionText || '').trim().replace(/([^.!?\u06D4\u061F])$/, '$1.')
+            + (q.TimeLimitSeconds > 0 ? ' You have ' + this.spokenTime(q.TimeLimitSeconds) + ' to answer.' : ''),
+            () => this.zone.run(() => {
+                if (!this.asking) { return; }
+                this.asking = false;
+                if (this.state === 'ready') { this.beginLeadIn(); }
+            }));
+    }
+
+    private spokenTime(seconds: number): string {
+        var m = Math.floor(seconds / 60), s = seconds % 60;
+        var unit = function (n: number, name: string) { return n + ' ' + name + (n === 1 ? '' : 's'); };
+        return (m ? unit(m, 'minute') : '') + (m && s ? ' and ' : '') + (s || !m ? unit(s, 'second') : '');
     }
 
     /* ---- camera ----------------------------------------------------------- */
@@ -346,6 +502,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     /* MUST be called straight from a click - see the class comment. */
     grantAccess() {
         this.errorMsg = '';
+        this.voice.prime();
         this.openStream(null, null);
     }
 
@@ -387,6 +544,12 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                        the microphone that has just been released. */
                     this.stopMicMeter();
                     this.startMicMeter();
+
+                    this.welcome();
+                    if (this.state === 'device') {
+                        this.announceSoon(() => this.state === 'device' && this.deviceWorking
+                            ? 'Your camera and microphone are working. Press Continue Interview when you are ready.' : '', 300);
+                    }
                 });
             },
             (err: any) => {
@@ -476,7 +639,11 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                 if (level !== self.micLevel) {
                     self.zone.run(function () {
                         self.micLevel = level;
-                        if (level > 12) { self.micSeenSound = true; }
+                        /* Not the interviewer's voice coming back out of the
+                           speakers: that proves nothing about the candidate. */
+                        if (level > 12 && !self.voiceSpeaking && Date.now() - self.voiceEndedAt > 900) {
+                            self.micSeenSound = true;
+                        }
                     });
                 }
             }, 100);
@@ -490,6 +657,17 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             try { this.audioCtx.close(); } catch (e) { /* already closed */ }
         }
         this.audioCtx = null;
+    }
+
+    /* With the voice on, the test is the voice itself, through the output it
+       will really use. Speech always plays on the system's default speaker -
+       no browser lets a page choose another for it - which is why the speaker
+       picker is hidden while the voice is on. */
+    testSound() {
+        this.voice.prime();
+        if (!this.voice.on) { this.testSpeaker(); return; }
+        this.speakerTested = true;
+        this.voice.say('This is the voice that will read your questions. If you can hear me clearly, your speaker is working.');
     }
 
     /* A short tone rather than an audio file: nothing to ship, nothing to
@@ -576,7 +754,12 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                 if (track.kind === 'audio') {
                     track.addEventListener('mute', function () {
                         if (self.watchedStream !== stream) { return; }
-                        self.zone.run(function () { self.micMuted = true; });
+                        self.zone.run(function () {
+                            self.micMuted = true;
+                            /* It can flicker, so only once it has lasted. */
+                            self.announceSoon(() => self.micMuted && self.live
+                                ? 'I can\'t hear you. Your microphone seems to be muted.' : '', 1200);
+                        });
                     });
                     track.addEventListener('unmute', function () {
                         if (self.watchedStream !== stream) { return; }
@@ -598,6 +781,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             this.errorMsg = kind === 'camera'
                 ? 'Your camera was disconnected. Reconnect it, then try again.'
                 : 'Your microphone was disconnected. Reconnect it, then try again.';
+            this.announce(this.errorMsg);
             return;
         }
 
@@ -655,6 +839,13 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.errorMsg = '';
         this.state = 'device';
         this.listDevices();
+        /* A moment later, because whether it was unplugged or had its
+           permission withdrawn is only known just after the event. */
+        this.announceSoon(() => this.state !== 'device' || this.deviceWorking ? ''
+            : this.deviceTitle + '. Your answers so far are saved. '
+                + (this.deviceLost === 'permission'
+                    ? 'Please allow access again, then press Reconnect.'
+                    : 'Please reconnect it, then press Reconnect.'), 500);
     }
 
     /* The device screen's button. Straight from a click, because a revoked
@@ -662,6 +853,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
        A device picked earlier that has since gone is not insisted on. */
     reconnectDevice() {
         this.errorMsg = '';
+        this.voice.prime();
         this.releaseCamera();
         this.stopMicMeter();
         var cam = this.hasDevice(this.cameras, this.selectedCameraId) ? this.selectedCameraId : null;
@@ -718,6 +910,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
            still a dropped connection. */
         if (!navigator.onLine) { this.goOffline(); return; }
         this.state = 'ready';
+        this.announce('Thank you. Press ' + this.startLabel + ' when you are ready for the next question.');
     }
 
     get deviceTitle(): string {
@@ -809,6 +1002,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         if (!this.canStart) { return; }
 
         this.state = 'arming';
+        this.hush();
+        this.voice.prime();
         var self = this;
         var attemptId = this.access.AttemptId;
 
@@ -881,6 +1076,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         if (this.holdsSession) { this.supersede(); return; }
         if (this.state === 'consent' || this.state === 'loading') {
             if (this.state === 'consent') { this.releaseCamera(); this.stopMicMeter(); }
+            this.hush();
             this.pendingResume = true;
             this.state = 'superseded';
         }
@@ -957,6 +1153,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             ? 'You left the interview page. Please stay on this page until you finish — this has been noted for the hiring team.'
             : 'You left the interview page again (' + this.tabSwitchCount + ' times). Each time is shared with the hiring team.';
 
+        this.announce('Please stay on the interview page until you finish.');
+
         /* Fire and forget, like the metrics: losing this report must never
            cost the candidate their interview. A takeover is the exception. */
         this.api.reportTabSwitch(this.token, this.access.AttemptId, this.hiddenQuestionId,
@@ -994,6 +1192,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.errorMsg = '';
         this.tabWarning = '';
         this.pendingResume = false;
+        this.hush();
         this.state = 'superseded';
     }
 
@@ -1055,6 +1254,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     startRecording() {
         if (this.state !== 'ready' || !this.mediaStream) { return; }
         this.cancelLeadIn();
+        /* Nothing of the interviewer's may run into the answer. */
+        this.hush();
 
         var q = this.currentQuestion;
         if (!q) { return; }
@@ -1069,10 +1270,15 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
            behaviour on a browser too old to answer the question. */
         this.recordingMime = this.pickRecordingMime();
 
+        /* Asked for explicitly: left to itself Chrome records at 2.5 Mbps,
+           about 19 MB a minute. The server keeps answers at 640 wide, which
+           1 Mbps covers, so this costs nothing HR would see and uploads in
+           well under half the time. */
+        var options: any = { videoBitsPerSecond: 1000000, audioBitsPerSecond: 64000 };
+        if (this.recordingMime) { options.mimeType = this.recordingMime; }
+
         try {
-            this.recorder = this.recordingMime
-                ? new MediaRecorder(this.mediaStream, { mimeType: this.recordingMime })
-                : new MediaRecorder(this.mediaStream);
+            this.recorder = new MediaRecorder(this.mediaStream, options);
         } catch (e) {
             /* A browser can advertise a type and still refuse it. Falling
                back to no options is better than failing the interview. */
@@ -1137,6 +1343,19 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.startedAt = Date.now();
         this.state = 'recording';
 
+        /* Pieces should arrive every second. If none has, ask for one: some
+           browsers are only slow to hand them over, and an answer must not be
+           cut off for that. Only when asking brings nothing either is nothing
+           being recorded, and they are told now, not after a long answer. */
+        var started = this.recorder;
+        var nothingYet = () => this.recorder === started && this.state === 'recording'
+            && started.state === 'recording' && this.chunks.length === 0;
+        setTimeout(() => {
+            if (!nothingYet()) { return; }
+            try { started.requestData(); } catch (e) { return; }
+            setTimeout(() => { if (nothingYet()) { this.stopRecording(); } }, 4000);
+        }, 6000);
+
         this.startObservers();
 
         /* A limit of 0 - or a missing one - means the applicant answers for as
@@ -1152,10 +1371,40 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         return !!this.currentQuestion && this.currentQuestion.TimeLimitSeconds > 0;
     }
 
+    /* The last stretch of a timed answer. Not used on a limit so short that it
+       would be showing for most of the answer. */
+    readonly lowTimeSeconds = 10;
+    get isTimeLow(): boolean {
+        return this.state === 'recording' && this.isTimed
+            && this.currentQuestion.TimeLimitSeconds >= this.lowTimeSeconds * 2
+            && this.secondsLeft <= this.lowTimeSeconds;
+    }
+
+    /* On a question: the question / video / button layout. */
+    get live(): boolean {
+        return this.state === 'ready' || this.state === 'recording' || this.state === 'uploading';
+    }
+
+    /* Something the candidate needs to act on or know about right now. Lights
+       the edge of the video along with the alert itself. */
+    get needsAttention(): boolean {
+        return this.isTimeLow || !!this.tabWarning
+            || (this.state === 'recording' && (!!this.silenceNotice || this.networkDown))
+            || (this.live && (this.micMuted || !!this.errorMsg));
+    }
+
+    /* Long questions are set smaller, so the whole question is always visible
+       without pushing the video or the button off the screen. */
+    get questionSize(): string {
+        var length = this.currentQuestion ? (this.currentQuestion.QuestionText || '').length : 0;
+        return length > 320 ? 'air-question-xl' : length > 140 ? 'air-question-l' : '';
+    }
+
     stopRecording() {
         if (this.state !== 'recording') { return; }
         this.stopTicking();
         this.silenceNotice = '';
+        this.hush();
         /* Observers stop BEFORE the recorder, so the summaries describe the
            answer and not the pause afterwards while the upload runs. */
         this.stopObservers();
@@ -1167,7 +1416,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.tickHandle = setInterval(() => {
             this.zone.run(() => {
                 this.secondsLeft--;
-                if (this.secondsLeft <= 0) { this.stopRecording(); }
+                if (this.secondsLeft <= 0) { this.stopRecording(); return; }
             });
         }, 1000);
     }
@@ -1186,13 +1435,15 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         var self = this;
 
         this.speech.start(this.mediaStream, function () {
-            /* The chime is the prompt. The on-screen line is its companion,
-               and its substitute for anyone with the volume down or no Web
-               Audio - which is why the notice shows either way rather than
-               only when the sound fails. */
+            /* The chime, with the on-screen line as its companion and its
+               substitute for anyone with the volume down - which is why the
+               notice shows either way rather than only when the sound fails.
+               Not the voice: see announce(). */
             playSilenceCue();
             self.zone.run(function () {
-                self.silenceNotice = 'Still recording — carry on, or move to the next question when you are done.';
+                self.silenceNotice = self.isLastQuestion
+                    ? 'Still recording \u2014 carry on, or finish when you are done.'
+                    : 'Still recording \u2014 carry on, or move to the next question when you are done.';
             });
         }, function () {
             /* They started talking again, so the prompt has done its job.
@@ -1318,6 +1569,15 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         var fileName = 'answer-' + q.AttemptQuestionId + this.extensionFor(mime);
         this.chunks = [];
 
+        /* The one case with nothing to keep: the recorder produced no video at
+           all, so the question has not been answered. */
+        if (blob.size === 0) {
+            this.state = 'ready';
+            this.errorMsg = 'Your camera did not record anything. Please start this answer again.';
+            this.announce(this.errorMsg);
+            return;
+        }
+
         /* Kept until the server confirms it - in memory, and on disk so that
            closing the page does not lose it either. The disk write is not
            waited for: it protects against a reload, and must never delay an
@@ -1329,7 +1589,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             seconds: seconds,
             fileName: fileName,
             blob: blob,
-            savedAt: Date.now()
+            savedAt: Date.now(),
+            uploadId: newUploadId()
         };
         /* After the last piece is written, because saving the whole answer
            also clears its pieces away. */
@@ -1353,10 +1614,66 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
            shown there, rather than flicking back to the question panel each
            time a connection is tried. */
         if (this.state !== 'offline') { this.state = 'uploading'; }
-        this.uploadPercent = 0;
         this.lastProgressAt = Date.now();
         this.startWatchdog();
 
+        if (this.wholeUploads) { this.sendWhole(p); } else { this.sendPiece(p); }
+    }
+
+    /* The next piece of the answer, or the finish once they are all there. */
+    private sendPiece(p: PendingAnswer) {
+        var total = p.blob.size;
+        var from = p.sentBytes || 0;
+        if (from >= total) { this.finishUpload(p); return; }
+
+        var piece = p.blob.slice(from, Math.min(from + this.pieceBytes, total));
+        this.uploadSub = this.api.uploadAnswerPart(this.token, p.attemptId, p.attemptQuestionId,
+                                                   p.uploadId, from, piece).subscribe(
+            (ev: any) => {
+                if (ev.type === HttpEventType.UploadProgress) {
+                    this.lastProgressAt = Date.now();
+                    this.uploadPercent = Math.min(99, Math.round(
+                        (from + Math.min(ev.loaded, piece.size)) / total * 100));
+                } else if (ev.type === HttpEventType.Response) {
+                    this.uploadSub = null;
+                    this.lastProgressAt = Date.now();
+                    this.onUploadState(p, from, ev.body);
+                }
+            },
+            err => this.onSendFailed(err, p, piece.size));
+    }
+
+    private finishUpload(p: PendingAnswer) {
+        this.uploadSub = this.api.finishAnswerUpload(this.token, p.attemptId, p.attemptQuestionId,
+                                                     p.uploadId, p.blob.size, p.seconds, p.fileName).subscribe(
+            (state: any) => {
+                this.uploadSub = null;
+                this.onUploadState(p, p.blob.size, state);
+            },
+            err => this.onSendFailed(err, p, 0));
+    }
+
+    /* The server's own count decides what is sent next. Usually that is the
+       next piece; after a reload it is wherever the earlier page got to. */
+    private onUploadState(p: PendingAnswer, sentFrom: number, state: any) {
+        if (state && state.Stored) { this.stopWatchdog(); this.onPendingStored(p); return; }
+
+        var received = state && state.Received >= 0 ? state.Received : sentFrom;
+        /* No further on, or more than there is: not something another
+           immediate request will fix. */
+        if (received === sentFrom || received > p.blob.size) {
+            if (received > p.blob.size) { p.uploadId = newUploadId(); received = 0; }
+            p.sentBytes = received;
+            this.stopWatchdog();
+            this.goOffline(true);
+            return;
+        }
+        p.sentBytes = received;
+        this.sendPiece(p);
+    }
+
+    private sendWhole(p: PendingAnswer) {
+        this.uploadPercent = 0;
         this.uploadSub = this.api.uploadAnswer(this.token, p.attemptId, p.attemptQuestionId,
                                                p.seconds, p.blob, p.fileName).subscribe(
             (ev: any) => {
@@ -1369,26 +1686,43 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                     this.onPendingStored(p);
                 }
             },
-            err => {
-                this.uploadSub = null;
-                this.stopWatchdog();
-                if (this.isSuperseded(err)) { this.supersede(); return; }
+            err => this.onSendFailed(err, p, 0));
+    }
 
-                /* The connection, not the answer: keep it and wait. */
-                if (this.isNetworkError(err)) { this.goOffline(); return; }
+    /* Nothing here gives the answer up. The candidate is never sent back to
+       record it again: it was recorded, and it is still here. */
+    private onSendFailed(err: any, p: PendingAnswer, pieceSize: number) {
+        this.uploadSub = null;
+        this.stopWatchdog();
+        if (this.isSuperseded(err)) { this.supersede(); return; }
 
-                /* Refused for a reason retrying will not fix - an expired
-                   link, a rejected file. Back to 'ready' on the SAME question,
-                   not forward: the answer did not reach the server, so moving
-                   on would silently drop it. Re-recording is allowed - the
-                   newest take counts. */
-                this.pending = null;
-                this.saving.then(function () { deletePendingAnswer(p.key); });
-                this.stopRetry();
-                this.state = 'ready';
-                this.errorMsg = this.messageFrom(err,
-                    'That answer could not be uploaded. Please record it again.');
-            });
+        /* The connection, not the answer: keep it and wait. */
+        if (this.isNetworkError(err)) { this.goOffline(); return; }
+
+        if (err.status === 401) { this.interviewClosed(); return; }
+
+        if ((err.status === 404 || err.status === 405) && !this.wholeUploads) {
+            this.wholeUploads = true;
+            this.sendPending();
+            return;
+        }
+
+        /* Too much for this server in one go: smaller pieces, at once. */
+        if (err.status === 413 && pieceSize > this.minPieceBytes) {
+            this.pieceBytes = Math.max(this.minPieceBytes, Math.floor(pieceSize / 2));
+            this.sendPending();
+            return;
+        }
+
+        this.goOffline(true);
+    }
+
+    /* The 60 minutes are over (or HR withdrew the invite): the server will
+       not take anything more, however often it is sent. The answer is left on
+       disk rather than deleted. */
+    private interviewClosed() {
+        this.fail('This interview has closed, so nothing more can be sent. '
+            + 'The answers saved before it closed are with the recruitment team.');
     }
 
     /* The server has the answer. Only now is the next question shown. */
@@ -1397,6 +1731,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
            before the write does, and deleting first would leave the copy. */
         this.saving.then(function () { deletePendingAnswer(p.key); });
         this.pending = null;
+        this.saveTrouble = false;
         this.uploadPercent = 0;
         this.errorMsg = '';
         if (this.answeredIds.indexOf(p.attemptQuestionId) < 0) {
@@ -1420,8 +1755,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
 
     /* Only failures that mean "could not get through": no response at all,
        a timeout, or a gateway in front of the API that could not reach it.
-       A 500 is the API answering, and retrying it forever would trap the
-       candidate on the offline screen for a fault they cannot fix. */
+       A 500 is the API answering: that is retried as well, but the screen
+       must not blame the candidate's connection for it. */
     private isNetworkError(err: any): boolean {
         if (!navigator.onLine) { return true; }
         var status = err ? err.status : 0;
@@ -1430,9 +1765,15 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
 
     /* Holds the interview where it is until the connection is back. Nothing
        moves on from here except a successful send. */
-    private goOffline() {
+    private goOffline(saveTrouble?: boolean) {
         this.cancelLeadIn();
         this.errorMsg = '';
+        if (this.state !== 'offline' || this.saveTrouble !== !!saveTrouble) {
+            this.voice.say(saveTrouble
+                ? 'Your answer is still being saved. You do not need to answer again. Please wait, and keep this page open.'
+                : 'You are offline. Your answers are safe. Please reconnect to the internet, and we will carry on.');
+        }
+        this.saveTrouble = !!saveTrouble;
         this.state = 'offline';
         this.startRetry();
     }
@@ -1545,7 +1886,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         /* Between questions: hold here rather than open the next one. While
            recording nothing changes - the answer records locally and the
            banner says so; it is sent once they finish. */
-        if (this.state === 'ready' || this.state === 'uploading') { this.goOffline(); }
+        if (this.state === 'ready' || this.state === 'uploading' || this.state === 'offline') { this.goOffline(); return; }
     }
 
     private onBrowserOnline() {
@@ -1615,6 +1956,11 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         var next = this.leftovers.shift();
         if (next) {
             this.pending = next;
+            if (!next.uploadId) {
+                /* Remembered, so that another reload carries on with it. */
+                next.uploadId = newUploadId();
+                this.saving = savePendingAnswer(next);
+            }
             if (next.interrupted) { this.leftoversInterrupted++; }
             this.notice = next.interrupted
                 ? 'Saving the answer you were recording when the page was reloaded…'
@@ -1640,6 +1986,11 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
            which they would otherwise have to find a link for. */
         if (this.currentIndex < 0) { this.currentIndex = this.questions.length - 1; this.finish(); return; }
         this.goReadyOrDevice(false);
+        if (this.state !== 'ready') { return; }
+        this.announce(this.notice || this.answeredCount > 0
+            ? this.notice + ' Press ' + this.startLabel + ' when you are ready.'
+            : 'Let\'s begin. ' + (this.voice.on ? 'I will read each question to you, then count down to the recording. ' : '')
+                + 'Press ' + this.startLabel + ' when you are ready.');
     }
 
     private advance() {
@@ -1656,8 +2007,12 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
        screen instead of opening a question nobody can be seen answering. */
     private goReadyOrDevice(leadIn: boolean) {
         if (this.deviceLost) { this.enterDevicePause(); return; }
+        var wasOffline = this.state === 'offline';
         this.state = 'ready';
-        if (leadIn) { this.beginLeadIn(); }
+        /* The first question keeps its button: nothing should record before
+           the applicant has deliberately begun. */
+        if (!leadIn || this.answeredIds.length === 0) { return; }
+        this.askQuestion(wasOffline ? 'You are back online.' : 'Thank you.');
     }
 
     /* After the first answer, the interview carries itself: the next
@@ -1678,10 +2033,6 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     private beginLeadIn() {
         this.cancelLeadIn();
 
-        /* The first question keeps its button: nothing should record before
-           the applicant has deliberately begun. */
-        if (this.answeredIds.length === 0) { return; }
-
         var self = this;
         this.autoStartIn = 3;
 
@@ -1701,6 +2052,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     private cancelLeadIn() {
         if (this.leadInHandle) { clearInterval(this.leadInHandle); this.leadInHandle = null; }
         this.autoStartIn = 0;
+        /* Whatever stops the countdown stops the question being read too. */
+        if (this.asking) { this.asking = false; this.voice.stop(); }
     }
 
     /* Whether moving on from here ends the interview rather than opening
@@ -1716,8 +2069,10 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
        liked, which the timed ones are meant to prevent and which made the
        first answer not comparable with the rest. */
     get isAwaitingStart(): boolean {
-        return this.state === 'ready' && !this.autoStartIn;
+        return this.state === 'ready' && !this.autoStartIn && !this.asking;
     }
+
+    readonly startLabel = 'Start Answering';
 
     get isLastQuestion(): boolean {
         var remaining = 0;
@@ -1754,19 +2109,23 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             () => {
                 this.finishSub = null;
                 this.pendingFinish = false;
+                this.saveTrouble = false;
                 this.stopGuards();
                 this.releaseCamera();
                 this.notice = '';
                 this.state = 'done';
+                var name = firstName(this.access.CandidateName);
+                this.voice.say('Thank you' + (name ? ', ' + name : '') + '. Your interview is submitted, '
+                    + 'and the recruitment team will be in touch. You can close this page now.');
             },
             err => {
                 this.finishSub = null;
                 if (this.isSuperseded(err)) { this.supersede(); return; }
                 if (this.isNetworkError(err)) { this.goOffline(); return; }
-                this.pendingFinish = false;
-                this.stopRetry();
-                this.state = 'ready';
-                this.errorMsg = this.messageFrom(err, 'We could not submit your interview. Please try again.');
+                if (err.status === 401) { this.interviewClosed(); return; }
+                /* Every answer is stored; only the submit is owed. Back to
+                   'ready' here would offer to record a question again. */
+                this.goOffline(true);
             });
     }
 
@@ -1785,6 +2144,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.releaseCamera();
         this.state = 'error';
         this.errorMsg = message;
+        this.hush();
+        if (this.access) { this.voice.say('Something went wrong. ' + message); }
     }
 
     private messageFrom(err: any, fallback: string): string {

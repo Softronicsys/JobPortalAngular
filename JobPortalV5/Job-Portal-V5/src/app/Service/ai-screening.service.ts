@@ -419,7 +419,46 @@ export class AiScreeningService {
             { headers: this.roomHeaders(roomToken) });
     }
 
-    /* One answer per question, uploaded as each finishes rather than all at the
+    /* One piece of an answer. Recordings are sent in pieces because a whole one
+       can be larger than the web server accepts in a single request, and the
+       server refuses it before the API is ever reached. The reply says how much
+       of the recording the server now holds, which is where the next piece
+       starts - so an interrupted upload carries on rather than starting over. */
+    uploadAnswerPart(roomToken: string, attemptId: number, attemptQuestionId: number,
+                     uploadId: string, offset: number, piece: Blob): Observable<HttpEvent<any>> {
+        var form = new FormData();
+        form.append('AttemptId', String(attemptId));
+        form.append('AttemptQuestionId', String(attemptQuestionId));
+        form.append('UploadId', uploadId);
+        form.append('Offset', String(offset));
+        form.append('file', piece, 'piece');
+
+        return this.http.request<any>(new HttpRequest('POST',
+            this.url('api/AIScreeningRoom/UploadAnswerPart'),
+            form,
+            { headers: this.roomHeaders(roomToken), reportProgress: true }));
+    }
+
+    /* Every piece is there: store it as the answer. Safe to repeat. */
+    finishAnswerUpload(roomToken: string, attemptId: number, attemptQuestionId: number, uploadId: string,
+                       totalBytes: number, durationSeconds: number, fileName: string): Observable<any> {
+        return this.http.post<any>(
+            this.url('api/AIScreeningRoom/FinishAnswerUpload'),
+            {
+                AttemptId: attemptId,
+                AttemptQuestionId: attemptQuestionId,
+                UploadId: uploadId,
+                TotalBytes: totalBytes,
+                DurationSeconds: durationSeconds,
+                FileName: fileName
+            },
+            { headers: this.roomHeaders(roomToken) });
+    }
+
+    /* The whole answer in one request. Only used against an API from before
+       the two calls above.
+
+       One answer per question, uploaded as each finishes rather than all at the
        end - so a dropped connection costs one answer, not the whole interview.
        multipart/form-data: Content-Type is deliberately NOT set, so the browser
        adds the multipart boundary itself. */

@@ -297,6 +297,9 @@ export class AppComponent {
 
     onOffline() {
         this.eventManager.addGlobalEventListener("window", 'offline', (e) => {
+            /* The interview room explains a dropped connection itself, and keeps
+               recording through it. This dialog would cover the question. */
+            if (this.router.url.indexOf('/ai-screening/interview') === 0) { return; }
             $("#myModalInternetDis").modal("show");
         });
      

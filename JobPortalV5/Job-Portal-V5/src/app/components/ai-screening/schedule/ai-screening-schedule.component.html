@@ -88,35 +88,93 @@
         This is your final change. After this your interview time cannot be moved again.
       </div>
 
-      <form class="ais-fields" (ngSubmit)="submit()" #slotForm="ngForm" novalidate>
-        <div class="ais-field">
-          <label for="aisDate">Date</label>
-          <!-- A list of the days inside the window, not a free date field:
-               the format is ours (day before month) rather than the browser's,
-               and an invalid day cannot be picked at all. -->
-          <select id="aisDate" name="pickedDate" [(ngModel)]="pickedDate"
-                  (ngModelChange)="onDateChange()" required [disabled]="state === 'saving'">
-            <option *ngFor="let d of availableDates" [value]="d.value">{{ d.label }}</option>
-          </select>
+      <form class="ais-fields" (ngSubmit)="submit()" novalidate>
+        <!-- Calendar on one side, start times on the other, the way Zoom and
+             Google Meet bookings work. Days outside the window are disabled,
+             so the window does not have to be read and remembered. -->
+        <div class="ais-picker">
+
+          <div class="ais-cal">
+            <div class="ais-cal-head">
+              <button type="button" class="ais-cal-nav" aria-label="Previous month"
+                      (click)="moveMonth(-1)" [disabled]="!canGoBack || state === 'saving'">&#8249;</button>
+              <strong aria-live="polite">{{ monthLabel }}</strong>
+              <button type="button" class="ais-cal-nav" aria-label="Next month"
+                      (click)="moveMonth(1)" [disabled]="!canGoForward || state === 'saving'">&#8250;</button>
+            </div>
+
+            <div class="ais-cal-grid">
+              <span *ngFor="let n of weekdayNames" class="ais-cal-dow">{{ n }}</span>
+              <ng-container *ngFor="let day of calendarDays">
+                <span *ngIf="!day"></span>
+                <button *ngIf="day" type="button" class="ais-day"
+                        [class.ais-day-on]="day.value === pickedDate"
+                        [disabled]="!day.open || state === 'saving'"
+                        [attr.aria-label]="day.label"
+                        [attr.aria-pressed]="day.value === pickedDate"
+                        (click)="pickDate(day.value)">{{ day.num }}</button>
+              </ng-container>
+            </div>
+          </div>
+
+          <div class="ais-times">
+            <div class="ais-times-head">
+              <strong>{{ pickedDateText }}</strong>
+              <div class="ais-interval" role="group" aria-label="Time slot interval">
+                <button *ngFor="let i of intervals" type="button"
+                        [class.ais-interval-on]="i === interval"
+                        [attr.aria-pressed]="i === interval"
+                        [disabled]="state === 'saving'"
+                        (click)="setSlotInterval(i)">{{ i }} min</button>
+              </div>
+            </div>
+
+            <div class="ais-slots" #slotList>
+              <div *ngFor="let group of slotGroups" class="ais-slot-group"
+                   [attr.data-group]="group.name">
+                <span class="ais-slot-title">{{ group.name }}</span>
+                <div class="ais-slot-grid">
+                  <button *ngFor="let slot of group.slots" type="button" class="ais-slot"
+                          [class.ais-slot-on]="!customTime && slot.value === pickedTime"
+                          [attr.aria-pressed]="!customTime && slot.value === pickedTime"
+                          [disabled]="state === 'saving'"
+                          (click)="pickTime(slot.value)">{{ slot.label }}</button>
+                </div>
+              </div>
+              <p *ngIf="slotGroups.length === 0" class="ais-slots-empty">
+                No {{ interval }}-minute slots are left on this day. Try a shorter interval,
+                another day, or enter an exact time below.
+              </p>
+            </div>
+
+            <!-- Any minute inside the window is bookable, so a time between
+                 slots stays possible. -->
+            <button type="button" class="ais-custom-toggle" [disabled]="state === 'saving'"
+                    (click)="toggleCustom()">
+              {{ customTime ? 'Choose from the list instead' : 'Enter an exact time' }}
+            </button>
+
+            <div *ngIf="customTime" class="ais-field ais-custom">
+              <label for="aisTime">Start time</label>
+              <input id="aisTime" type="time" name="pickedTime" [(ngModel)]="pickedTime"
+                     [min]="minTime" [max]="maxTime" [disabled]="state === 'saving'">
+              <span class="ais-field-note" *ngIf="minTime">Must start at or after {{ displayTime(minTime) }} on this day.</span>
+              <span class="ais-field-note" *ngIf="maxTime">Must start at or before {{ displayTime(maxTime) }} on this day.</span>
+            </div>
+          </div>
         </div>
 
-        <div class="ais-field">
-          <label for="aisTime">Time</label>
-          <input id="aisTime" type="time" name="pickedTime" [(ngModel)]="pickedTime" required
-                 [min]="minTime" [max]="maxTime" [disabled]="state === 'saving'">
-          <span class="ais-field-note" *ngIf="minTime">Must start at or after {{ displayTime(minTime) }} on this day.</span>
-          <span class="ais-field-note" *ngIf="maxTime">Must start at or before {{ displayTime(maxTime) }} on this day.</span>
-        </div>
+        <p class="ais-zone">All times are in the company's local time.</p>
 
         <!-- What is actually about to be booked, spelled out. -->
-        <div class="ais-selected" *ngIf="selectedSlotText">
+        <div class="ais-selected" aria-live="polite">
           <span class="ais-selected-label">You are booking</span>
-          <strong>{{ selectedSlotText }}</strong>
+          <strong>{{ selectedSlotText || 'Choose a start time above' }}</strong>
         </div>
 
         <div *ngIf="errorMsg" class="ais-error">{{ errorMsg }}</div>
 
-        <button type="submit" class="ais-cta" [disabled]="state === 'saving' || !slotForm.form.valid">
+        <button type="submit" class="ais-cta" [disabled]="state === 'saving' || !canSubmit">
           {{ state === 'saving' ? 'BOOKING…' : (invite?.IsScheduled ? 'CHANGE MY TIME' : 'CONFIRM SCHEDULE') }}
         </button>
       </form>

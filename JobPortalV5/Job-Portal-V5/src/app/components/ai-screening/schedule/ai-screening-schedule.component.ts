@@ -1,7 +1,10 @@
-import { Component, OnInit, ElementRef } from '@angular/core';
+import { Component, OnInit, ElementRef, ViewChild } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { AiScreeningService, ScreeningInviteLanding, ScreeningTheme } from '@app/Service/ai-screening.service';
 import { applyScreeningTheme } from '../screening-theme';
+
+export interface CalendarDay { value: string; num: number; label: string; open: boolean; }
+export interface SlotGroup { name: string; slots: { value: string, label: string }[]; }
 
 /*
  * The AI screening scheduling page - the whole of the applicant's interaction.
@@ -22,13 +25,12 @@ import { applyScreeningTheme } from '../screening-theme';
  * file rather than by DatePipe or a native control, so it reads the same for
  * everyone: "Tue 24 Nov 2026", never 11/24/2026.
  *
- * That is also why the date is a SELECT of the days actually available and not
- * an <input type="date">. A native date field renders in the browser's UI
- * locale - a machine set to US English shows 11/24/2026 and there is no markup
- * that changes it; lang="en-GB" on the input, on a wrapper, or on the document
- * is ignored by Chrome, which was tested rather than assumed. Listing the valid
- * days has two further advantages: the booking window stops being something the
- * applicant must read and remember, and a day outside it cannot be chosen.
+ * That is also why the date is our own calendar and not an
+ * <input type="date">. A native date field renders in the browser's UI locale -
+ * a machine set to US English shows 11/24/2026 and there is no markup that
+ * changes it; lang="en-GB" on the input, on a wrapper, or on the document is
+ * ignored by Chrome, which was tested rather than assumed. Drawing the days
+ * ourselves also means a day outside the booking window cannot be chosen.
  */
 @Component({
     selector: 'app-ai-screening-schedule',
@@ -44,18 +46,38 @@ export class AiScreeningScheduleComponent implements OnInit {
     invite: ScreeningInviteLanding = null;
     errorMsg = '';
 
-    /* The picker is split into date + time because Angular 6 has no datetime
-       control. Both are plain strings, combined on submit. */
+    /* The choice itself: "yyyy-MM-dd" and 24-hour "HH:mm", combined on submit.
+       pickedTime stays empty until the applicant picks one, so nothing is
+       booked by default. */
     pickedDate = '';
     pickedTime = '';
 
     /* The days the applicant may actually choose, earliest first. */
-    availableDates: { value: string, label: string }[] = [];
+    availableDates: string[] = [];
 
-    /* Bounds for the time input, applied only on the first and last day of the
+    /* The calendar: the month on show and its cells, null for the blanks
+       before the 1st. */
+    weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    monthLabel = '';
+    calendarDays: CalendarDay[] = [];
+    canGoBack = false;
+    canGoForward = false;
+    private viewMonth: Date = null;
+
+    /* The start times offered, and how far apart they are. */
+    intervals = [15, 30, 60];
+    interval = 30;
+    slotGroups: SlotGroup[] = [];
+
+    /* True while the applicant is typing an exact time instead. */
+    customTime = false;
+
+    /* Bounds for the exact time, applied only on the first and last day of the
        window - in between, any time of day is inside it. */
     minTime = '';
     maxTime = '';
+
+    @ViewChild('slotList') slotList: ElementRef;
 
     /* Set once the slot is taken. */
     confirmedStart: string = null;
@@ -94,24 +116,15 @@ export class AiScreeningScheduleComponent implements OnInit {
 
                 this.availableDates = this.buildDateList(invite.EarliestStartAt, invite.LatestStartAt);
 
-                /* Pre-fill with the existing slot when rescheduling, otherwise
-                   with the earliest time they may pick - so the form is valid
-                   the moment it loads rather than starting in an error state. */
-                var seed = invite.IsScheduled && invite.ScheduledStartAt
-                    ? invite.ScheduledStartAt
-                    : invite.EarliestStartAt;
-
-                this.pickedDate = this.datePart(seed);
-                this.pickedTime = this.timePart(seed);
-
-                /* A booked slot that has since fallen outside the window - the
-                   invite's last day moving closer - would otherwise leave the
-                   select showing nothing at all. */
-                if (!this.isDateAvailable(this.pickedDate) && this.availableDates.length > 0) {
-                    this.pickedDate = this.availableDates[0].value;
-                }
-
-                this.onDateChange();
+                /* Open on the day already booked when rescheduling, otherwise on
+                   the first day that still has a slot - late in the evening
+                   that is tomorrow. No time is preselected: when
+                   rescheduling, confirming the same time again would spend one
+                   of the applicant's changes for nothing. */
+                var booked = invite.IsScheduled ? this.datePart(invite.ScheduledStartAt) : '';
+                this.customTime = false;
+                this.pickedTime = '';
+                this.pickDate(this.availableDates.indexOf(booked) >= 0 ? booked : this.firstOpenDate());
 
                 /* Out of changes means no picker at all - see isLocked. */
                 this.state = this.isLocked ? 'locked' : 'ready';
@@ -123,29 +136,164 @@ export class AiScreeningScheduleComponent implements OnInit {
             });
     }
 
+    /* ---- the picker ------------------------------------------------------- */
+
     /* The time bounds depend on which day is chosen: the first day of the
        window starts part-way through it, and the last day ends part-way
-       through it. Without this an applicant can pick a valid-looking time on
-       the first day that is already in the past, and only find out on submit. */
-    onDateChange() {
-        if (!this.invite) { return; }
+       through it. A time already chosen survives the move when it is still
+       possible on the new day. */
+    pickDate(value: string) {
+        if (!this.invite || !value) { return; }
 
-        var firstDay = this.datePart(this.invite.EarliestStartAt);
-        var lastDay = this.datePart(this.invite.LatestStartAt);
+        this.pickedDate = value;
+        this.minTime = this.minTimeOn(value);
+        this.maxTime = this.maxTimeOn(value);
 
-        this.minTime = this.pickedDate === firstDay ? this.timePart(this.invite.EarliestStartAt) : '';
-        this.maxTime = this.pickedDate === lastDay ? this.timePart(this.invite.LatestStartAt) : '';
+        if (!this.isTimeInWindow(this.pickedTime)) { this.pickedTime = ''; }
 
-        if (this.minTime && this.pickedTime < this.minTime) { this.pickedTime = this.minTime; }
-        if (this.maxTime && this.pickedTime > this.maxTime) { this.pickedTime = this.maxTime; }
+        var d = this.parseLocal(value);
+        this.showMonth(new Date(d.getFullYear(), d.getMonth(), 1));
+        this.refreshSlots();
+    }
+
+    pickTime(value: string) {
+        this.customTime = false;
+        this.pickedTime = value;
+        this.errorMsg = '';
+    }
+
+    setSlotInterval(minutes: number) {
+        this.interval = minutes;
+        this.dropHiddenTime();
+        this.refreshSlots();
+    }
+
+    toggleCustom() {
+        this.customTime = !this.customTime;
+        this.dropHiddenTime();
+    }
+
+    moveMonth(step: number) {
+        this.showMonth(new Date(this.viewMonth.getFullYear(), this.viewMonth.getMonth() + step, 1));
+    }
+
+    get pickedDateText(): string {
+        var d = this.parseLocal(this.pickedDate);
+        return d ? this.shortDate(d) : '';
+    }
+
+    get canSubmit(): boolean {
+        return !!this.pickedDate && this.isTimeInWindow(this.pickedTime);
+    }
+
+    /* A time that is not in the list must not stay selected without being
+       visible anywhere in it. */
+    private dropHiddenTime() {
+        if (!this.customTime && this.slotsOn(this.pickedDate).indexOf(this.pickedTime) < 0) {
+            this.pickedTime = '';
+        }
+    }
+
+    /* "HH:mm" strings are zero-padded, so they compare correctly as text. */
+    private isTimeInWindow(time: string): boolean {
+        return !!time
+            && (!this.minTime || time >= this.minTime)
+            && (!this.maxTime || time <= this.maxTime);
+    }
+
+    private minTimeOn(date: string): string {
+        return date === this.datePart(this.invite.EarliestStartAt) ? this.timePart(this.invite.EarliestStartAt) : '';
+    }
+
+    private maxTimeOn(date: string): string {
+        return date === this.datePart(this.invite.LatestStartAt) ? this.timePart(this.invite.LatestStartAt) : '';
+    }
+
+    /* The start times on one day, on round clock times and inside the window. */
+    private slotsOn(date: string): string[] {
+        var min = this.minTimeOn(date);
+        var max = this.maxTimeOn(date);
+        var out: string[] = [];
+
+        for (var m = 0; m < 24 * 60; m += this.interval) {
+            var value = this.pad(Math.floor(m / 60)) + ':' + this.pad(m % 60);
+            if ((!min || value >= min) && (!max || value <= max)) { out.push(value); }
+        }
+
+        return out;
+    }
+
+    private firstOpenDate(): string {
+        for (var i = 0; i < this.availableDates.length; i++) {
+            if (this.slotsOn(this.availableDates[i]).length > 0) { return this.availableDates[i]; }
+        }
+        return this.availableDates[0] || '';
+    }
+
+    private refreshSlots() {
+        var groups: SlotGroup[] = [
+            { name: 'Early morning', slots: [] },
+            { name: 'Morning', slots: [] },
+            { name: 'Afternoon', slots: [] },
+            { name: 'Evening', slots: [] }
+        ];
+
+        this.slotsOn(this.pickedDate).forEach(value => {
+            var group = value < '09:00' ? 0 : value < '12:00' ? 1 : value < '17:00' ? 2 : 3;
+            groups[group].slots.push({ value: value, label: this.displayTime(value) });
+        });
+
+        this.slotGroups = groups.filter(g => g.slots.length > 0);
+
+        /* Every hour is bookable, so a full day starts at midnight. Bring the
+           chosen time, or else 9 AM, into view once the list is drawn. */
+        setTimeout(() => {
+            if (!this.slotList) { return; }
+            var list = this.slotList.nativeElement as HTMLElement;
+            var target = (list.querySelector('.ais-slot-on')
+                || list.querySelector('[data-group="Morning"]')) as HTMLElement;
+            list.scrollTop = target
+                ? target.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop - 4
+                : 0;
+        });
+    }
+
+    private showMonth(first: Date) {
+        var year = first.getFullYear();
+        var month = first.getMonth();
+        var count = new Date(year, month + 1, 0).getDate();
+        var cells: CalendarDay[] = [];
+
+        for (var b = 0; b < first.getDay(); b++) { cells.push(null); }
+
+        for (var n = 1; n <= count; n++) {
+            var d = new Date(year, month, n);
+            var value = this.isoDate(d);
+            cells.push({
+                value: value,
+                num: n,
+                label: this.longDate(d),
+                open: this.availableDates.indexOf(value) >= 0
+            });
+        }
+
+        this.viewMonth = first;
+        this.calendarDays = cells;
+        this.monthLabel = AiScreeningScheduleComponent.Months[month] + ' ' + year;
+
+        /* ISO dates compare as text: is there an open day on either side? */
+        var dates = this.availableDates;
+        this.canGoBack = dates.length > 0 && dates[0] < this.isoDate(first);
+        this.canGoForward = dates.length > 0
+            && dates[dates.length - 1] > this.isoDate(new Date(year, month, count));
     }
 
     submit() {
         if (this.state === 'saving') { return; }
 
         var local = this.combine(this.pickedDate, this.pickedTime);
-        if (!local) {
-            this.errorMsg = 'Please choose both a date and a time.';
+        if (!local || !this.canSubmit) {
+            this.errorMsg = 'Please choose a date and a time inside the slot range.';
             return;
         }
 
@@ -261,7 +409,7 @@ export class AiScreeningScheduleComponent implements OnInit {
     /* The slot selected right now, written out in full, so what is about to be
        booked is never in doubt. */
     get selectedSlotText(): string {
-        if (!this.pickedDate || !this.pickedTime || !this.invite) { return ''; }
+        if (!this.invite || !this.canSubmit) { return ''; }
 
         var start = this.parseLocal(this.combine(this.pickedDate, this.pickedTime));
         if (!start) { return ''; }
@@ -293,22 +441,15 @@ export class AiScreeningScheduleComponent implements OnInit {
         return value.substring(value.indexOf('T') + 1, value.indexOf('T') + 6);
     }
 
-    private isDateAvailable(value: string): boolean {
-        for (var i = 0; i < this.availableDates.length; i++) {
-            if (this.availableDates[i].value === value) { return true; }
-        }
-        return false;
-    }
-
     /* Every day from the first to the last, inclusive.
 
        Built by stepping a Date one calendar day at a time rather than by adding
        24 hours to a timestamp, so a daylight-saving change inside the window
        cannot drop or duplicate a day. */
-    private buildDateList(from: string, to: string): { value: string, label: string }[] {
+    private buildDateList(from: string, to: string): string[] {
         var start = this.parseLocal(from);
         var end = this.parseLocal(to);
-        var out: { value: string, label: string }[] = [];
+        var out: string[] = [];
 
         if (!start || !end) { return out; }
 
@@ -319,7 +460,7 @@ export class AiScreeningScheduleComponent implements OnInit {
            misconfigured one must not spin here forever. */
         var guard = 0;
         while (cursor.getTime() <= last.getTime() && guard < 400) {
-            out.push({ value: this.isoDate(cursor), label: this.shortDate(cursor) });
+            out.push(this.isoDate(cursor));
             cursor = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 1);
             guard++;
         }

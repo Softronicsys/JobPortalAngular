@@ -18,7 +18,11 @@ export class JobPortalAuthInterceptor implements HttpInterceptor {
         var authRequest = this.addAuth(request);
         return next.handle(authRequest).pipe(
             catchError((error: HttpErrorResponse) => {
-                if (!error || error.status !== 401 || this.isRefreshRequest(request.url)) {
+                /* The interview room signs its calls with its own token. A 401
+                   there means the interview has closed, not that a login ran
+                   out, and the candidate may have no login at all. */
+                if (!error || error.status !== 401 || this.isRefreshRequest(request.url)
+                    || request.headers.has('X-Room-Token')) {
                     return throwError(error);
                 }
 

@@ -173,7 +173,9 @@ const appRoutes: Routes = [
     {
       path: 'ai-screening/interview',
       component: AiScreeningRoomComponent,
-      data: { hideButtons: true, hideButtons1: true }
+      /* No portal header at all: the room fills the window and carries the
+         logo itself. */
+      data: { hideHeader: true, hideButtons: true, hideButtons1: true }
     },
 
     /* The signed-in way in. Unlike the two above it carries no token, so the
