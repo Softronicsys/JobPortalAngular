@@ -1027,6 +1027,29 @@ export class MyJobsComponent implements OnInit {
 
     selectedJob: number;
 
+    canViewCtc(job: any): boolean {
+      return !!job && job.Offerletterissued === true && Number(job.RecPositionAppliedId || job.Id || 0) > 0;
+    }
+
+    viewCtc(job: any, event?: Event) {
+      if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      if (!this.canViewCtc(job)) { return; }
+
+      this.router.navigate(['/ctc-offer-letter'], {
+        queryParams: {
+          recPositionAppliedId: Number(job.RecPositionAppliedId || job.Id),
+          offerLetterStatus: job.OfferLetterStatus,
+          jobCode: job.JobCode,
+          recommendedByEmpId: job.RecommendedByEmpId,
+          companyId: job.CompanyId,
+          viewMode: 'ctc'
+        }
+      });
+    }
+
     viewOfferLetter(DocText: string, job: any, event?: Event) {
       debugger;
       if (event) {

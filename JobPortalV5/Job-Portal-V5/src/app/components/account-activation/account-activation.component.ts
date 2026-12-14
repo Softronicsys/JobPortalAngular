@@ -544,18 +544,11 @@ export class AccountActivationComponent implements OnInit {
                         this.CompanyIdService.CompanyId + "," + this._config.environment.CompanyGroupID
                     );
 
-                    // Redirect to MyProfile and tell dashboard to open CTC tab
-
-                    sessionStorage.setItem('OpenApplicantPackageTab', '1');
-
-                    this.objRouter.navigateByUrl('/MyProfile', { replaceUrl: true });
-                    //this.objRouter.navigate([
-                    //    "MyProfile",
-                    //    {
-                    //        showPersonalInfo: false,
-                    //        isctc: 1
-                    //    }
-                    //]);
+                    // Preserve CTC mode so the dashboard displays the Applicant Package tab.
+                    this.objRouter.navigate(['/MyProfile'], {
+                        queryParams: { isctc: 1 },
+                        replaceUrl: true
+                    });
                 }
 
             }, (error: any) => {

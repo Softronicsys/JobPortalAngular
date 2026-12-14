@@ -704,7 +704,7 @@ export class ProfessionalInfoComponent implements OnInit {
             this.getRating();
         //    this.getCitiesByCountryIdDropdown();
             this.getCitiesDropdown();
-           
+            this.loadProfessionalDocumentCategories();
 
             //this.CompanyId = response.CompanyId;
             //Constants.CompanyId = this.CompanyId;
@@ -5358,6 +5358,185 @@ export class ProfessionalInfoComponent implements OnInit {
           $(this).addClass('selected').siblings().removeClass("selected");
         });
       }
+    }
+
+    professionalDocumentCategoryIds: any[] = [];
+    professionalDocumentTypes: any[] = [];
+    professionalUploadedFiles: any[] = [];
+
+    loadProfessionalDocumentCategories() {
+      const requestObject = {
+        ApplicantId: localStorage.getItem("AppId"),
+        Culture: Constants.Culture,
+        CompanyId: this.CompanyIdService.CompanyId
+      };
+      const endpoint = this.isFF ? Constants.GetDocumentsCat_TypeFF : Constants.GetDocumentsCat_Type;
+      this.http.post(this._config.environment.baseUrl + endpoint, requestObject, { headers: this.dataService.headers })
+        .subscribe((response: any) => {
+          const rows = Array.isArray(response) ? response : [];
+          this.professionalDocumentTypes = rows.filter(doc => this.belongsOnProfessionalSection(doc));
+          const named = this.professionalDocumentTypes.filter(doc => this.categoryName(doc) === 'professional');
+          const source = named.length ? named : this.professionalDocumentTypes;
+          this.professionalDocumentCategoryIds = Array.from(new Set(source.map(doc => doc.DocCategoryTypeId)));
+        }, (error: any) => {
+          console.log(error);
+        });
+
+      const gridUrl = this._config.environment.baseUrl + Constants.GetEducationalGrid;
+      this.http.post(gridUrl, requestObject, { headers: this.dataService.headers })
+        .subscribe((response: any) => {
+          this.professionalUploadedFiles = Array.isArray(response) ? response : [];
+        }, (error: any) => {
+          console.log(error);
+        });
+    }
+
+    isVisibleProfessionalCategory(categoryId: any): boolean {
+      return this.professionalDocsForCategory(categoryId).length > 0;
+    }
+
+    isMandatoryProfessionalCategory(categoryId: any): boolean {
+      return this.professionalDocsForCategory(categoryId)
+        .some(doc => doc.Mandatory === true || doc.Mandatory == 1);
+    }
+
+    getProfessionalCategoryName(categoryId: any): string {
+      const match = this.professionalDocumentTypes.find(doc => doc.DocCategoryTypeId == categoryId);
+      return match && match.CategoryName ? match.CategoryName : '';
+    }
+
+    professionalDocsForCategory(categoryId: any): any[] {
+      const rows = this.professionalDocumentTypes || [];
+      const match = rows.find(doc => doc.DocCategoryTypeId == categoryId);
+      if (match && this.categoryName(match) === 'professional') {
+        return rows;
+      }
+      return rows.filter(doc => doc.DocCategoryTypeId == categoryId);
+    }
+
+    professionalUploadedDocs(categoryId: any): any[] {
+      const visibleTypeIds = this.professionalDocsForCategory(categoryId).map(doc => doc.DocumentID);
+      return (this.professionalUploadedFiles || [])
+        .filter(file => visibleTypeIds.some(id => id == file.DocId));
+    }
+
+    profSelectedDocumentType: any = null;
+    profDocumentTitle: string = "";
+    profDocValidation: boolean = false;
+    private profDocFile: File | null = null;
+
+    beginProfessionalDocument() {
+      this.profSelectedDocumentType = null;
+      this.profDocumentTitle = "";
+      this.profDocValidation = false;
+      this.profDocFile = null;
+    }
+
+    onProfessionalDocumentFile(event) {
+      this.profDocFile = event.target.files && event.target.files[0] ? event.target.files[0] : null;
+    }
+
+    professionalDocumentTypeName(documentId: any): string {
+      const match = (this.professionalDocumentTypes || []).find(doc => doc.DocumentID == documentId);
+      return match && match.TypeName ? match.TypeName : "N/A";
+    }
+
+    saveProfessionalDocument(index: number) {
+      const selected = (this.professionalDocumentTypes || []).find(doc => doc.DocumentID == this.profSelectedDocumentType);
+      if (!selected || !this.profDocumentTitle || this.profDocumentTitle.trim() === "" || !this.profDocFile) {
+        this.profDocValidation = true;
+        return;
+      }
+      const model = {
+        CompanyId: this.CompanyIdService.CompanyId,
+        DocTypeId: selected.DocumentID,
+        ExtDocCategoryId: selected.DocCategoryTypeId,
+        EduDocTitle: this.profDocumentTitle.trim(),
+        Email: localStorage.getItem("Email"),
+        AppId: localStorage.getItem("AppId"),
+        EduDocFilename: this.profDocFile.name,
+        Action: Action.Insert
+      };
+      const body = new FormData();
+      body.append("jpProfileImage", this.profDocFile, this.profDocFile.name);
+      body.append("Model", JSON.stringify(model));
+      this.openSpinner();
+      this.http.post(this._config.environment.baseUrl + Constants.SaveEducationalDetail, body, { headers: this.dataService.multipartHeaders() })
+        .subscribe((response: any) => {
+          this.HideSpinner();
+          if (response.isValid) {
+            this.isTick = true;
+            this.SuccessMsg = response.Msg;
+            $("#SuccessPopup").modal("show");
+            this.popuphide();
+            this.loadProfessionalDocumentCategories();
+            $("#profDocModal" + index).modal("hide");
+          } else {
+            this.profDocValidation = true;
+          }
+        }, () => this.HideSpinner());
+    }
+
+    viewProfessionalDocument(appDocId: any) {
+      const fileUrl = this._config.environment.baseUrl + Constants.ViewEducationalDoc
+        + "?AppId=" + localStorage.getItem("AppId")
+        + "&Type=3&CompanyId=" + this.CompanyIdService.CompanyId
+        + "&AppDocId=" + appDocId;
+      this.http.get(fileUrl, { observe: "response", responseType: "blob" }).subscribe((response: HttpResponse<Blob>) => {
+        if (response == null || response.body == null) {
+          return;
+        }
+        const blobUrl = window.URL.createObjectURL(response.body);
+        const anchor = document.createElement("a");
+        anchor.href = blobUrl;
+        anchor.download = "Document";
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        window.URL.revokeObjectURL(blobUrl);
+      });
+    }
+
+    deleteProfessionalDocument(appDocId: any) {
+      if (!(this.ApprovalStatus == "R" || this.ApprovalStatus == null)) {
+        return;
+      }
+      const requestObject = {
+        AppDocId: appDocId,
+        AppId: localStorage.getItem("AppId"),
+        Email: localStorage.getItem("Email")
+      };
+      this.openSpinner();
+      this.http.post(this._config.environment.baseUrl + Constants.DeleteEducationalGrid, requestObject, { headers: this.dataService.headers })
+        .subscribe((response: any) => {
+          this.HideSpinner();
+          this.isTick = true;
+          this.SuccessMsg = response.Msg;
+          $("#SuccessPopup").modal("show");
+          this.popuphide();
+          this.loadProfessionalDocumentCategories();
+        }, () => this.HideSpinner());
+    }
+
+    private belongsOnProfessionalSection(doc: any): boolean {
+      const flag = doc ? doc.Visibility : null;
+      const visible = flag === true || flag === 1 || flag === '1';
+      return visible && this.resolvedDocumentSection(doc) === 'Professional';
+    }
+
+    private resolvedDocumentSection(doc: any): string {
+      const explicit = doc && doc.DocumentSection != null ? String(doc.DocumentSection).trim().toLowerCase() : '';
+      if (explicit === 'professional') {
+        return 'Professional';
+      }
+      if (explicit === 'personal') {
+        return 'Personal';
+      }
+      return this.categoryName(doc) === 'professional' ? 'Professional' : 'Personal';
+    }
+
+    private categoryName(doc: any): string {
+      return doc && doc.CategoryName != null ? String(doc.CategoryName).trim().toLowerCase() : '';
     }
 
     ForSelectedRowColor6() {

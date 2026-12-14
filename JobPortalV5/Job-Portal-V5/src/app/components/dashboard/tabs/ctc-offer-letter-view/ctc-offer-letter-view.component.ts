@@ -24,6 +24,7 @@ export class CtcOfferLetterViewComponent implements OnInit {
   contributions: any[] = [];
   deductions: any[] = [];
   docText: string = '';
+  offerLetterLoading: boolean = false;
   selectedJob: number = 0;
   selectedAction: number = 0;
   expectedJoiningDate: string = '';
@@ -78,16 +79,44 @@ export class CtcOfferLetterViewComponent implements OnInit {
   }
 
   onViewOfferLetter() {
-    try {
-      if (this.docText) {
-        $('#myModalofferCTC .modal-body').html(this.docText);
-      } else {
-        $('#myModalofferCTC .modal-body').html('<p>No offer letter template found.</p>');
-      }
-      $('#myModalofferCTC').modal('show');
-    } catch {
-      // no-op
+    if (this.docText && this.docText.trim()) {
+      this.showOfferLetterContent(this.docText);
+      return;
     }
+    if (this.offerLetterLoading) { return; }
+
+    this.offerLetterLoading = true;
+    this.showOfferLetterContent('<p>Loading offer letter...</p>');
+    const request = {
+      ApplicantId: localStorage.getItem('AppId'),
+      Culture: Constants.Culture,
+      CompanyId: '-1',
+      CompanyGroupID: this.config.environment.CompanyGroupID
+    };
+    this.dataService.post(this.config.environment.baseUrl + Constants.GetAppliedJobs, request).subscribe(
+      (response: any) => {
+        this.offerLetterLoading = false;
+        const jobs: any[] = response && Array.isArray(response.Data) ? response.Data : [];
+        const job = jobs.find(item => Number(item.RecPositionAppliedId || item.Id || 0) === this.recPositionAppliedId);
+        this.docText = job && job.DocText ? job.DocText.toString() : '';
+        if (job) {
+          this.jobCode = (job.JobCode || '').toString();
+          this.companyId = Number(job.CompanyId || 0);
+          this.recommendedByEmpId = Number(job.RecommendedByEmpId || 0);
+          this.selectedJob = Number(job.OfferLetterStatus || 0);
+        }
+        this.showOfferLetterContent(this.docText || '<p>No offer letter is available for this application.</p>');
+      },
+      () => {
+        this.offerLetterLoading = false;
+        this.showOfferLetterContent('<p>The offer letter could not be loaded. Please try again.</p>');
+      }
+    );
+  }
+
+  private showOfferLetterContent(content: string) {
+    $('#myModalofferCTC .modal-body').html(content);
+    $('#myModalofferCTC').modal('show');
   }
 
   openDateModal(action: number) {

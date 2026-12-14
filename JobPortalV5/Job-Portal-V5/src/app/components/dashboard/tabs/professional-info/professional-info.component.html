@@ -31,6 +31,32 @@
       width: 171px;
     }
 
+  .prof-doc-grid {
+    width: 100% !important;
+    table-layout: fixed;
+  }
+
+  .prof-doc-grid thead,
+  .prof-doc-grid tbody,
+  .prof-doc-grid tr {
+    display: table;
+    width: 100%;
+    table-layout: fixed;
+  }
+
+  .prof-doc-grid th,
+  .prof-doc-grid td {
+    width: auto;
+  }
+
+  .prof-doc-grid .prof-doc-action {
+    width: 8%;
+  }
+
+  .prof-doc-grid .prof-doc-col {
+    width: 30.66%;
+  }
+
 
 
   body {
@@ -2146,6 +2172,108 @@
 
     </form>
 
+    <div *ngFor="let item of professionalDocumentCategoryIds; let i = index">
+      <form *ngIf="isVisibleProfessionalCategory(item)" style="font-size:12px;" [style.borderBottom]="[BorderColor ? BorderColor : DefaultBorderColor]">
+        <br />
+        <div class="row" style="display:flex;">
+          <div class="col-sm-3">
+            <div class="form-group">
+              <p [style.color]="[ThemeFontColor ? ThemeFontColor : DefaultFontColor]" style="font-size:20px;">
+                <span *ngIf="isMandatoryProfessionalCategory(item)" style="color:red; font-size:22px; margin-left: -10px !important;">*</span>{{ getProfessionalCategoryName(item) }}
+              </p>
+            </div>
+          </div>
+          <div class="col-sm-7"></div>
+          <div class="col-sm-2 padding-unset">
+            <div class="form-group">
+              <a data-toggle="modal" *ngIf="ApprovalStatus == 'R' || ApprovalStatus == null" [style.border]="[BorderColor ? BorderColor : DefaultBorderColor]" [style.color]="[ThemeFontColor ? ThemeFontColor : DefaultFontColor]" style="margin-top: 4px;" [attr.data-target]="'#profDocModal' + i" class="btnClass popupStyle clrhover uppercase" data-backdrop="static" data-keyboard="false" (click)="beginProfessionalDocument()">
+                <span class="glyphicon glyphicon-plus"></span> {{Add}}
+              </a>
+              <div class="modal fade" [id]="'profDocModal' + i" role="dialog">
+                <div class="modal-dialog modal-lg">
+                  <div class="modal-content">
+                    <div class="modal-header" style="border-bottom: 0px solid #e5e5e5;">
+                      <button type="button" class="close" style="color:#007FFF;" data-dismiss="modal"><img src="assets/images/lookupclose.png"></button>
+                      <h4 class="modal-title PopupLeftRightPdngHeading" [style.color]="[ThemeFontColor ? ThemeFontColor : DefaultFontColor]">{{ getProfessionalCategoryName(item) }}</h4>
+                    </div>
+                    <div class="modal-body">
+                      <div class="row" *ngIf="profDocValidation">
+                        <div class="col-sm-12">
+                          <label style="color:red; float: right; margin-right: 25px;" class="forValidation"><span style="color:red;font-size:14px !important">*</span>Please enter required fields.</label>
+                        </div>
+                      </div>
+                      <div class="row PopupLeftRightPdngBoxExistance">
+                        <div class="col-sm-4">
+                          <div class="form-group">
+                            <p class="BlackTxtClr">Document Type</p>
+                            <select [(ngModel)]="profSelectedDocumentType" name="profDocumentType" class="selectpicker form-control">
+                              <option [ngValue]="null">N/A</option>
+                              <option *ngFor="let doc of professionalDocsForCategory(item)" [ngValue]="doc.DocumentID">{{doc.TypeName}}</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div class="col-sm-4">
+                          <div class="form-group">
+                            <p class="BlackTxtClr">Document Title</p>
+                            <input type="text" class="form-control fontSize12" placeholder="Enter Document Title" [(ngModel)]="profDocumentTitle" name="profDocumentTitle" style="border-radius:0px;">
+                          </div>
+                        </div>
+                        <div class="col-sm-4">
+                          <div class="form-group">
+                            <p class="BlackTxtClr">Attachment</p>
+                            <input type="file" (change)="onProfessionalDocumentFile($event)" class="form-control fontSize12" [id]="'profDocFile' + i" style="border-radius:0px;">
+                          </div>
+                        </div>
+                      </div>
+                      <div class="row">
+                        <div class="col-sm-12" align="center">
+                          <a class="btn greenBackgroundClr btnTextColor btn-lg SaveBtn1 clrhover" (click)="saveProfessionalDocument(i)">
+                            <img src="assets/images/btnSave.png" style="height: 12px; margin-bottom: 5px;"> &nbsp; {{Save}}
+                          </a>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="row" style="word-break: break-all !important;">
+          <div class="col-sm-12" style="margin-bottom:20px;">
+            <div class="ex2">
+              <table class="table prof-doc-grid">
+                <thead class="tableHeaderBackground tablePanelHeading" style="font-size: 12px;">
+                  <tr>
+                    <th class="fntFmly tblHeaderFnt prof-doc-action"></th>
+                    <th class="fntFmly tblHeaderFnt prof-doc-col"><strong style="color: #524d4d !important;">Document Type</strong></th>
+                    <th class="fntFmly tblHeaderFnt prof-doc-col"><strong style="color: #524d4d !important;">Document Title</strong></th>
+                    <th class="fntFmly tblHeaderFnt prof-doc-col"><strong style="color: #524d4d !important;">Attachment</strong></th>
+                  </tr>
+                </thead>
+                <tbody class="tblbodyclr member">
+                  <tr *ngIf="!professionalUploadedDocs(item) || professionalUploadedDocs(item).length <= 0" style="font-size: 12px;">
+                    <td colspan="4" style="text-align: center;"><span class="fntFmly">{{nodata}}</span></td>
+                  </tr>
+                  <tr *ngFor="let file of professionalUploadedDocs(item)">
+                    <td class="prof-doc-action">
+                      <div class="click-to-top">
+                        <a *ngIf="ApprovalStatus == 'R' || ApprovalStatus == null" class="fa fa-times" style="color: #C77874; vertical-align: middle; cursor:pointer;" (click)="deleteProfessionalDocument(file.AppDocId)"></a>
+                      </div>
+                    </td>
+                    <td class="fntWght fntFmly prof-doc-col">{{ professionalDocumentTypeName(file.DocId) }}</td>
+                    <td class="fntWght fntFmly prof-doc-col">{{ file.Subject }}</td>
+                    <td class="fntWght fntFmly prof-doc-col"><a (click)="viewProfessionalDocument(file.AppDocId)">View File</a></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <br />
+      </form>
+    </div>
+
     <!--New Added For field force -->
 
     <form action="/action_page.php" *ngIf="isFF == true" style="font-size:12px;border-bottom: 1px solid rgb(0, 127, 255); ">
@@ -2266,6 +2394,7 @@
 
 
     <!--End New Added For field force -->
+
 
   </div>
 

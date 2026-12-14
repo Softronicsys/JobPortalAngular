@@ -299,6 +299,10 @@
             <b>{{OfferLetterLegacy}}: &nbsp;&nbsp;</b>
             <a style="cursor:pointer;" *ngIf="item.Offerletterissued == true" (click)="viewLegacyOfferLetter(item, $event)">&nbsp;&nbsp;View</a>
           </div>
+          <div class="otherDetailsNormalView aligned-row" *ngIf="canViewCtc(item)">
+            <b>CTC: &nbsp;&nbsp;</b>
+            <a style="cursor:pointer;" (click)="viewCtc(item, $event)">View CTC</a>
+          </div>
           <div class="otherDetailsNormalView aligned-row" *ngIf="HasApplicantOfferRescind == true ">
             <b>{{OfferRescind}}: &nbsp;&nbsp;</b>
             <a style="cursor:pointer;" *ngIf="item.IsOfferRescinded == true" (click)="viewOfferLetter(item.DocText, 4, $event)">&nbsp;&nbsp;View</a>
@@ -334,6 +338,7 @@
               <th *ngIf="ShowAppStatusAtjobportal && HasJobStatusData" class="fntFmly tblHeaderFnt fntWght2" style="color: #524d4d !important;"><strong>{{lblJobStatus}}</strong></th>
               <th *ngIf="ShowAppStatusAtjobportal && HasApplicantStatusData" class="fntFmly tblHeaderFnt fntWght2" style="color: #524d4d !important;"><strong>{{ApplicantStatus}}</strong></th>
               <th *ngIf="HasApplicantOfferletterData == true" class="fntFmly tblHeaderFnt fntWght2" style="color: #524d4d !important; text-align: center"><strong>{{OfferLetterLegacy}}</strong></th>
+              <th *ngIf="HasApplicantOfferletterData == true" class="fntFmly tblHeaderFnt fntWght2" style="color: #524d4d !important; text-align: center"><strong>CTC</strong></th>
               <th *ngIf="HasApplicantOfferRescind == true" class="fntFmly tblHeaderFnt fntWght2" style="color: #524d4d !important; text-align: center"><strong>{{OfferRescind}}</strong></th>
 
               <th *ngIf="HasApplicantOfferletterData == true" class="fntFmly tblHeaderFnt fntWght2" style="color: #524d4d !important;"><strong>{{lblOfferLetterStatus}}</strong></th>
@@ -389,6 +394,9 @@
 
               <td *ngIf="HasApplicantOfferletterData == true " class="fntFmly fntWght fntFmly" style="cursor:pointer; text-align: center">
                 <a *ngIf="item.Offerletterissued == true" (click)="viewLegacyOfferLetter(item, $event)">&nbsp;&nbsp;View</a>
+              </td>
+              <td *ngIf="HasApplicantOfferletterData == true" class="fntFmly fntWght fntFmly" style="cursor:pointer; text-align: center">
+                <a *ngIf="canViewCtc(item)" (click)="viewCtc(item, $event)">View CTC</a>
               </td>
 
               <td *ngIf="HasApplicantOfferRescind == true " class="fntFmly fntWght fntFmly" style="cursor:pointer; text-align: center">

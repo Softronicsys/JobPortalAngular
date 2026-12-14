@@ -63,6 +63,7 @@ export class DashboardComponent implements OnInit {
   activeApplicantPackage: boolean = false;
   isApplicantPackageActive: boolean = false;
   showApplicantPackageTab: boolean = false;
+  loadedDashboardTabs: { [tab: string]: boolean } = {};
 
 
   CurrentPassword: string = "";
@@ -718,6 +719,7 @@ export class DashboardComponent implements OnInit {
   onTab_Click(tab: string) {
 
     debugger;
+    this.loadedDashboardTabs[tab] = true;
     this.isMyJobActive = false;
     this.isPersonalInfoActive = false;
     this.isProfessionalInfoActive = false;
