@@ -7108,8 +7108,10 @@ export class PersonalInfoComponent implements OnInit {
     getDocsByCategory(DocCategoryTypeId: number): any {
       //debugger;
       try {
-       if (this.EducationalDocGrid != null)
-        return this.EducationalDocGrid.filter(doc => doc.ExtDocCatId == DocCategoryTypeId);
+       if (this.EducationalDocGrid != null) {
+        const visibleTypeIds = this.getFilteredDocsByCategory(DocCategoryTypeId).map(doc => doc.DocumentID);
+        return this.EducationalDocGrid.filter(doc => visibleTypeIds.some(id => id == doc.DocId));
+       }
       } catch (error) {
         console.log(error);
         return [];
@@ -7152,11 +7154,7 @@ export class PersonalInfoComponent implements OnInit {
 
 
           //console.log(response);
-          this.Documents_Cat_Type = response;
-          //console.log(this.Documents_Cat_Type);
-
-
-          this.distinctCategoryID = Array.from(new Set(this.Documents_Cat_Type.map(doc => doc.DocCategoryTypeId)));
+          this.applyDocumentSectionFilter(response, 'Personal');
 
           //console.log(this.distinctCategoryID);
 
@@ -7185,11 +7183,7 @@ export class PersonalInfoComponent implements OnInit {
 
 
           //console.log(response);
-          this.Documents_Cat_Type = response;
-          //console.log(this.Documents_Cat_Type);           // DropDown Value
-
-
-          this.distinctCategoryID = Array.from(new Set(this.Documents_Cat_Type.map(doc => doc.DocCategoryTypeId))); // Section Id 
+          this.applyDocumentSectionFilter(response, 'Personal');
           this.refreshAccountEvidenceBinding();
 
           //console.log(this.distinctCategoryID);
@@ -7218,11 +7212,58 @@ export class PersonalInfoComponent implements OnInit {
     
   // Drop Down
 
-    getFilteredDocsByCategory(categoryName: string): { DocumentID: number, TypeName: string }[] {
-     
-      return this.Documents_Cat_Type
-        .filter(doc => doc.DocCategoryTypeId == categoryName)
+    getFilteredDocsByCategory(categoryName: string | number): { DocumentID: number, TypeName: string }[] {
+      return this.documentsForSectionHeading(categoryName)
         .map(doc => ({ DocumentID: doc.DocumentID, TypeName: doc.TypeName }));
+    }
+
+    isVisiblePersonalCategory(categoryId: any): boolean {
+      return this.documentsForSectionHeading(categoryId).length > 0;
+    }
+
+    private applyDocumentSectionFilter(response: any, section: string): void {
+      const rows = Array.isArray(response) ? response : [];
+      this.Documents_Cat_Type = rows.filter(doc => this.belongsOnDocumentSection(doc, section));
+      const named = this.Documents_Cat_Type.filter(doc => this.categoryName(doc) === section.toLowerCase());
+      const source = named.length ? named : this.Documents_Cat_Type;
+      this.distinctCategoryID = Array.from(new Set(source.map(doc => doc.DocCategoryTypeId)));
+    }
+
+    private documentsForSectionHeading(categoryId: string | number): any[] {
+      const rows = this.Documents_Cat_Type || [];
+      const match = rows.find(doc => doc.DocCategoryTypeId == categoryId);
+      const name = match ? this.categoryName(match) : '';
+      if (name === 'personal' || name === 'professional') {
+        return rows.filter(doc => this.belongsOnDocumentSection(doc, name === 'professional' ? 'Professional' : 'Personal'));
+      }
+      return rows.filter(doc => doc.DocCategoryTypeId == categoryId);
+    }
+
+    private belongsOnDocumentSection(doc: any, section: string): boolean {
+      if (!this.isPolicyDocumentVisible(doc)) {
+        return false;
+      }
+      return this.resolvedDocumentSection(doc) === section;
+    }
+
+    private resolvedDocumentSection(doc: any): string {
+      const explicit = doc && doc.DocumentSection != null ? String(doc.DocumentSection).trim().toLowerCase() : '';
+      if (explicit === 'professional') {
+        return 'Professional';
+      }
+      if (explicit === 'personal') {
+        return 'Personal';
+      }
+      return this.categoryName(doc) === 'professional' ? 'Professional' : 'Personal';
+    }
+
+    private categoryName(doc: any): string {
+      return doc && doc.CategoryName != null ? String(doc.CategoryName).trim().toLowerCase() : '';
+    }
+
+    private isPolicyDocumentVisible(doc: any): boolean {
+      const flag = doc ? doc.Visibility : null;
+      return flag === true || flag === 1 || flag === '1';
     }
 
 

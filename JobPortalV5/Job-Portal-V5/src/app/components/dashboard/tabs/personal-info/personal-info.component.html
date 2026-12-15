@@ -2920,7 +2920,7 @@
     <!--Educational Documents-->
 
     <div *ngFor="let item of distinctCategoryID; let i = index">
-      <form action="/action_page.php" style="font-size:12px;" [style.borderBottom]="[BorderColor ? BorderColor : DefaultBorderColor]">
+      <form *ngIf="isVisiblePersonalCategory(item)" action="/action_page.php" style="font-size:12px;" [style.borderBottom]="[BorderColor ? BorderColor : DefaultBorderColor]">
         <br />
         <div class="row " style="display:flex;">
           <div class="col-sm-3 ">
