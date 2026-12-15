@@ -9,6 +9,7 @@ import {
     ScreeningTheme
 } from '@app/Service/ai-screening.service';
 import { GetCompanyParameter } from '@app/Service/CompanyParameter.service';
+import { JobPortalSessionService } from '@app/Shared/Services/jobportal-session.service';
 import { applyScreeningTheme } from '../screening-theme';
 import { SpeechMonitor, playSilenceCue } from '../speech-monitor';
 import { InterviewerVoice, firstName } from '../interviewer-voice';
@@ -284,9 +285,19 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                 private api: AiScreeningService,
                 private zone: NgZone,
                 private host: ElementRef,
+                private session: JobPortalSessionService,
                 public company: GetCompanyParameter) { }
 
+    /* The portal account behind this page, if there is one. An emailed link
+       needs none, so this is for show: the token is still the credential. */
+    signedInName = '';
+
+    /* Links out of the room only while there is no interview to lose. */
+    get canLeave(): boolean { return !this.interviewRunning && this.state !== 'arming'; }
+
     ngOnInit() {
+        this.session.whoIsSignedIn().subscribe(name => { this.signedInName = name; });
+
         this.token = this.route.snapshot.queryParams['token'] || '';
 
         if (!this.token) {

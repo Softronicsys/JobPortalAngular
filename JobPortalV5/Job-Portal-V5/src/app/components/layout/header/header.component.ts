@@ -1,4 +1,4 @@
-import { Component, OnInit, Input, ElementRef } from '@angular/core';
+import { Component, OnInit, OnChanges, Input, ElementRef } from '@angular/core';
 import { Constants } from '../../../Helper/Constant';
 import { ThemeColorService } from '../../../Service/ThemeColor.service';
 import { GetCompanyParameter } from '../../../Service/CompanyParameter.service';
@@ -9,6 +9,7 @@ import { Labels } from '@app/Service/DatabaseLbl.service';
 import { DomSanitizer } from '@angular/platform-browser';
 declare var $: any;
 import { DataService } from '@app/Shared/Services/data.services';
+import { JobPortalSessionService } from '@app/Shared/Services/jobportal-session.service';
 
 
 @Component({
@@ -16,7 +17,7 @@ import { DataService } from '@app/Shared/Services/data.services';
     templateUrl: './header.component.html',
     styleUrls: ['./header.component.css']
 })
-export class HeaderComponent implements OnInit {
+export class HeaderComponent implements OnInit, OnChanges {
 
     // for backgrouud color // 
 
@@ -36,40 +37,27 @@ export class HeaderComponent implements OnInit {
     @Input()
     hideSignupButton: boolean = true;
 
-    /* Whether the person looking at this header is signed in.
+    /* Set by the route: only the AI interview pages name the signed-in
+       applicant. Someone who opens one from their own profile would otherwise
+       see SIGN IN and think they had been signed out. Every other page shows
+       Sign up / Sign in / About us. */
+    @Input()
+    showSignedIn: boolean = false;
 
-       The AI screening pages are reachable two ways - from an emailed link
-       with no session at all, and from the portal by a signed-in applicant -
-       and this header showed SIGN IN to both. To someone who had just clicked
-       through from their own profile that reads as having been signed out,
-       which is alarming on the page where they are about to sit an interview.
+    /* Empty when those buttons are to be shown instead. */
+    signedInName: string = '';
+    get isSignedIn(): boolean { return this.showSignedIn && !!this.signedInName; }
 
-       Read from storage rather than passed in, because the header sits above
-       the router outlet and has no route data of its own. AccessToken is what
-       the auth interceptor sends, so "signed in" here means the same thing it
-       means to every API call the page makes. */
-    get isSignedIn(): boolean {
-        try {
-            var token = localStorage.getItem('AccessToken');
-            return !!token && token.length > 0;
-        } catch (e) {
-            /* Storage can throw in a private window. A header that cannot
-               tell falls back to the signed-out buttons: never wrong, just
-               less helpful. */
-            return false;
-        }
-    }
-
-    get signedInName(): string {
-        try {
-            return localStorage.getItem('UserName') || '';
-        } catch (e) {
-            return '';
+    ngOnChanges() {
+        this.signedInName = '';
+        if (this.showSignedIn) {
+            this.session.whoIsSignedIn().subscribe(name => { this.signedInName = name; });
         }
     }
 
     constructor(public sanitizer: DomSanitizer, private Labels: Labels, private _config: AppConfigService, public CompanyIdService: GetCompanyParameter,
-        public ClrThemeChng: ThemeColorService, private http: HttpClient, private dataService: DataService) {
+        public ClrThemeChng: ThemeColorService, private http: HttpClient, private dataService: DataService,
+        private session: JobPortalSessionService) {
         //if (!isNullOrUndefined(localStorage.getItem('GroupId'))) {
         //    this._config.environment.CompanyGroupID = localStorage.getItem('GroupId');
         //}

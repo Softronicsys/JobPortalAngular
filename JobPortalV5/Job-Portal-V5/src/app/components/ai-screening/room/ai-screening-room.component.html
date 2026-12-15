@@ -23,6 +23,13 @@
         <span class="air-support-tag">Having trouble?</span>
         {{ access?.SupportContactName }}<span *ngIf="access?.SupportContactChannel"> — {{ access?.SupportContactChannel }}</span>
       </div>
+      <!-- A signed-in applicant, as on the scheduling page. Their name only
+           during the interview: a stray click on a link would leave it. -->
+      <div *ngIf="signedInName" class="air-who" [class.air-who-busy]="!canLeave">
+        <a *ngIf="canLeave" routerLink="/">Home</a>
+        <a *ngIf="canLeave" routerLink="/MyProfile" class="air-who-name">{{ signedInName }}</a>
+        <span *ngIf="!canLeave" class="air-who-name">{{ signedInName }}</span>
+      </div>
     </div>
     <div class="air-bar" *ngIf="live"><i [style.width.%]="(answeredCount / totalCount) * 100"></i></div>
 

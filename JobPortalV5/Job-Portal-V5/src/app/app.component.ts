@@ -24,6 +24,7 @@ export class AppComponent {
     isHeaderHide: boolean = true;
     hideHomeButton: boolean = true;
     hideSignupButton: boolean = true;
+    showSignedIn: boolean = false;
     key;
     key1;
     message: any;
@@ -48,6 +49,8 @@ export class AppComponent {
         this.router.events.subscribe(event => {
             if (event instanceof NavigationEnd) {
                     this.isHeaderHide = this.activatedRoute.snapshot.children[0].data['hideHeader'];
+
+                    this.showSignedIn = this.activatedRoute.snapshot.children[0].data['showSignedIn'] === true;
 
                     let hideButtons: boolean = this.activatedRoute.snapshot.children[0].data['hideButtons'];
                     if (!isNullOrUndefined(hideButtons) && hideButtons === true) {

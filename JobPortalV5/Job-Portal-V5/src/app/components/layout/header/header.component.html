@@ -23,9 +23,8 @@
           <!--<a href="https://www.serenahotels.com/en/about-us.html" target="_blank">
     About Us
   </a>&nbsp;&nbsp;&nbsp;-->
-          <!-- Home. Shown to a signed-in applicant whatever the route asked
-               for: a page with no way back to the portal is a dead end for
-               someone who arrived from their own profile. -->
+          <!-- Home. Also on the AI interview pages for a signed-in applicant,
+               who came from their own profile and needs a way back. -->
           <a [style.visibility]="(isSignedIn || hideHomeButton != true) ? 'visible' : 'hidden'"
              routerLink="/" (click)="emptyIDandCode()">
             <img style="width: 26px; margin-bottom: 6px;" src={{BackgroundImage}} />

@@ -164,18 +164,21 @@ const appRoutes: Routes = [
        hideButtons to hide Sign up / Sign in, and hideButtons1 to hide Home.
        Neither page has a session behind it, so offering either is misleading -
        and on the interview room it is worse than misleading, since a stray
-       click mid-recording navigates away from the sitting. */
+       click mid-recording navigates away from the sitting.
+
+       showSignedIn is the exception: an applicant who is signed in sees their
+       name and Home here, and on no other page. */
     {
       path: 'ai-screening/schedule',
       component: AiScreeningScheduleComponent,
-      data: { hideButtons: true, hideButtons1: true }
+      data: { hideButtons: true, hideButtons1: true, showSignedIn: true }
     },
     {
       path: 'ai-screening/interview',
       component: AiScreeningRoomComponent,
       /* No portal header at all: the room fills the window and carries the
          logo itself. */
-      data: { hideHeader: true, hideButtons: true, hideButtons1: true }
+      data: { hideHeader: true, hideButtons: true, hideButtons1: true, showSignedIn: true }
     },
 
     /* The signed-in way in. Unlike the two above it carries no token, so the
@@ -186,7 +189,7 @@ const appRoutes: Routes = [
       path: 'ai-screening/my',
       component: AiScreeningMyComponent,
       canActivate: [Security],
-      data: { hideButtons: true, hideButtons1: true }
+      data: { hideButtons: true, hideButtons1: true, showSignedIn: true }
     },
 
     { path: '**', component: PageNotFoundComponent }

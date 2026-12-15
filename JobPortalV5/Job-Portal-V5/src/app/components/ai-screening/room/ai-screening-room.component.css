@@ -315,6 +315,10 @@
 }
 .air-voice-off { background: #eef1f5; color: #6b7280; }
 
+.air-who { display: flex; flex: none; align-items: center; gap: 12px; font-size: 13px; font-weight: 600; line-height: 18px; }
+.air-who a { color: var(--air-accent); }
+.air-who-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 @media (prefers-reduced-motion: reduce) {
   .air-alert, .air-stage-attn::after, .air-wave i { animation: none; }
 }
@@ -679,6 +683,9 @@
   .air-logo { height: 26px; }
   .air-top-main { font-size: 14px; }
   .air-support { font-size: 11px; line-height: 15px; }
+  .air-who { font-size: 12px; }
+  .air-who-name { max-width: 120px; }
+  .air-who-busy { display: none; }
   .air-panel { padding: 12px; }
   .air-title-sm { font-size: 16px; line-height: 20px; }
 
@@ -712,6 +719,7 @@
   .air-app { padding: 5px 12px 6px; }
   .air-top { flex-wrap: nowrap; min-height: 0; margin-bottom: 4px; }
   .air-logo { height: 20px; }
+  .air-who-busy { display: none; }
   .air-bar { height: 3px; margin-bottom: 5px; }
   .air-live { gap: 5px; }
   .air-question { min-height: 34px; padding: 4px 12px; font-size: 16px; line-height: 20px; }
