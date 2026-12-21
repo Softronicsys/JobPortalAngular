@@ -57,6 +57,10 @@ export interface RecordingChunk {
     mime: string;
     data: Blob;
     at: number;
+    /* false while the question was still being read, true once the answer
+       had begun. Absent on pieces saved before the room recorded the
+       question too, which are treated as answers, as they always were. */
+    answering?: boolean;
 }
 
 var DB_NAME = 'hcms-ai-screening';
@@ -204,6 +208,16 @@ export function loadPendingAnswers(attemptId: number): Promise<PendingAnswer[]> 
             /* Without its first piece the recording has no header and
                cannot be played, so it is not worth sending. */
             if (pieces[0].seq !== 0) { return; }
+
+            /* The page went while the question was still being read: the
+               candidate never began to answer, so there is no answer to
+               keep. The question is asked again, as it was before the
+               recording started with the question. */
+            var answered = pieces.some(function (p) { return p.answering !== false; });
+            if (!answered) {
+                clearRecordingChunks(key);
+                return;
+            }
 
             var first = pieces[0];
             var last = pieces[pieces.length - 1];

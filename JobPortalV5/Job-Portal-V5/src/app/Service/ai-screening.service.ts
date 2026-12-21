@@ -341,6 +341,29 @@ export class AiScreeningService {
     /* The camera or microphone stopped working (restored false), or works
        again after the pause (restored true). Kind: camera | microphone |
        permission. For HR's integrity panel. */
+    /* How the interview window was used, beyond the tab itself:
+         focus      - the candidate worked in another window
+         fullscreen - the interview left full screen
+         window     - the window was made smaller than the screen (where
+                      full screen is not available)
+         display    - a second screen is connected (once per sitting) */
+    reportWindowEvent(roomToken: string, attemptId: number, report: {
+        kind: string, attemptQuestionId: number, awaySeconds: number,
+        whileRecording: boolean, windowPercent?: number
+    }): Observable<any> {
+        return this.http.post<any>(
+            this.url('api/AIScreeningRoom/ReportWindowEvent'),
+            {
+                AttemptId: attemptId,
+                AttemptQuestionId: report.attemptQuestionId || null,
+                Kind: report.kind,
+                AwaySeconds: report.awaySeconds,
+                WhileRecording: report.whileRecording,
+                WindowPercent: report.windowPercent == null ? null : report.windowPercent
+            },
+            { headers: this.roomHeaders(roomToken) });
+    }
+
     reportDeviceIssue(roomToken: string, attemptId: number, report: {
         attemptQuestionId: number, kind: string, restored: boolean,
         whileRecording: boolean, secondsIntoAnswer: number, pausedSeconds: number

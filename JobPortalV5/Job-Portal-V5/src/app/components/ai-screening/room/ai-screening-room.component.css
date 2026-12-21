@@ -758,3 +758,12 @@
   .air-offline-status { margin-bottom: 6px; }
   .air-offline .air-start { min-height: 36px; padding: 4px 6px; font-size: 12px; }
 }
+
+/* Why START AI INTERVIEW is off when the camera shows nothing. */
+.air-camera-hint {
+    margin: 10px 0 0;
+    color: #b91c1c;
+    font-size: 13px;
+    font-weight: 600;
+    text-align: right;
+}

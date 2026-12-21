@@ -14,6 +14,9 @@ import { applyScreeningTheme } from '../screening-theme';
 import { SpeechMonitor, playSilenceCue } from '../speech-monitor';
 import { InterviewerVoice, firstName } from '../interviewer-voice';
 import { PoseTracker } from '../pose-tracker';
+import { CameraWatch, CameraSummary } from '../camera-watch';
+import { WindowGuard } from '../window-guard';
+import { AnswerTimeline, TimelineSnapshot } from '../answer-timeline';
 import { HttpEventType } from '@angular/common/http';
 import {
     PendingAnswer, RecordingChunk, pendingKey, savePendingAnswer, deletePendingAnswer,
@@ -241,6 +244,58 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     private pose: PoseTracker = new PoseTracker();
     private poseActive = false;
 
+    /* Whether the camera is showing anything at all - see camera-watch.ts.
+       A covered lens still gives a "live" stream, so without this the room
+       happily recorded a black screen and nobody was told.
+         - Before the interview, and in front of START ANSWERING, a black
+           picture stops them going on: nothing has started yet.
+         - During an answer it only warns; cutting someone off mid-answer for
+           a flicker would be unfair. How long it was black is sent with the
+           answer's metrics, for HR to see. */
+    cameraBlocked = false;
+    private camera = new CameraWatch((blocked) => {
+        if (blocked) { this.timeline.on('camera'); } else { this.timeline.off('camera'); }
+        this.zone.run(() => { this.cameraBlocked = blocked; });
+    });
+    /* Taken when the answer's observers stop, so a slow upload cannot mix
+       it up with the next answer's count. */
+    private answerCamera: CameraSummary | null = null;
+
+    /* THE INTERVIEW WINDOW - see window-guard.ts.
+       The tab check alone missed split screen, floating windows and second
+       monitors, because the tab stays visible. So the interview runs full
+       screen (or, where a browser cannot, in a window filling the screen),
+       working in another window is counted, and a second screen is noted.
+         - Between questions the next one waits until the layout is back.
+         - During an answer it warns and records; the answer carries on.
+       Everything is reported to HR as what happened, never as a verdict. */
+    layoutOk = true;
+    focusLossCount = 0;
+    private guard = new WindowGuard({
+        focusReturned: (ms) => { this.zone.run(() => { this.onWindowFocusReturned(ms); }); },
+        layoutChanged: () => { this.zone.run(() => { this.onLayoutChanged(); }); }
+    });
+    private layoutLostAt = 0;
+    private layoutLostKind = '';
+    private layoutLostWhileRecording = false;
+    private layoutLostQuestionId = 0;
+    private layoutLostPercent = 100;
+    private secondScreenReported = false;
+
+    get fullscreenRequired(): boolean { return this.guard.fullscreenRequired; }
+
+    /* THE QUESTION IS PART OF THE RECORDING - see beginReading(). */
+    reading = false;            // recording, question still being read
+    voiceReading = false;       // ...by the interviewer's voice (microphone off)
+    readCountdown = 0;          // ...or silently, this many seconds left
+    private readTimer: any = null;
+    private readToken = 0;
+    private abandoning = false;
+
+    /* When things happened inside the answer, for HR to skip to. */
+    private timeline = new AnswerTimeline();
+    private answerTimeline: TimelineSnapshot | null = null;
+
     /* Shown when the applicant is prompted for silence, as a companion to
        the spoken alert - and as the whole alert on a browser with no speech
        synthesis, which is the case on some Android builds. */
@@ -261,8 +316,6 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     voiceSpeaking = false;
     private voiceEndedAt = 0;
     private welcomed = false;
-    /* The current question is being read out; recording has not started. */
-    asking = false;
     private delayedLine: any = null;
 
     /* The lead-in before an auto-started answer, in seconds. 0 means no
@@ -390,13 +443,16 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
 
         this.preview.nativeElement.srcObject = this.mediaStream;
         this.streamAttached = true;
+        this.camera.start(this.preview.nativeElement);
     }
 
     ngOnDestroy() {
+        this.stopReadTimer();
         this.stopTicking();
         this.cancelLeadIn();
         this.stopMicMeter();
         this.stopObservers();
+        this.camera.stop();
         this.releaseCamera();
         this.stopGuards();
         this.hush();
@@ -414,9 +470,10 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
        browser's echo cancelling does not cover its speech engine. Everything
        that can happen during an answer has its own alert on the screen. */
     private announce(text: string) {
+        /* While the voice reads the question the microphone is off, so a line
+           can go in front of the question, which is then read again. */
+        if (this.reading && this.voiceReading) { this.readAloud(text); return; }
         if (this.state === 'recording') { return; }
-        if (this.asking) { this.askQuestion(text); return; }
-        if (this.autoStartIn) { return; }
         this.voice.say(text);
     }
 
@@ -443,7 +500,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         }
         clearTimeout(this.delayedLine);
         /* Turned off half way through a question: they can read it. */
-        if (this.asking) { this.asking = false; this.beginLeadIn(); }
+        if (this.reading && this.voiceReading) { this.readSilently(); }
     }
 
     /* Once, when the camera first opens: the first moment a browser allows
@@ -474,20 +531,61 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     /* The button in front of the first question, and of the next one after an
        interruption. */
     startQuestion() {
+        /* The deliberate start of an answer. Not on a black picture. */
+        if (this.cameraBlocked) { return; }
+        /* Not outside full screen either. Pressing the button IS the way back
+           in - it is a click, which is what full screen needs - and the
+           question starts once the browser has done it. */
+        if (!this.layoutOk) {
+            if (!this.guard.fullscreenRequired) { return; }
+            this.guard.enterFullscreen().then(() => {
+                this.zone.run(() => {
+                    this.onLayoutChanged();
+                    if (this.layoutOk) { this.startQuestion(); }
+                });
+            });
+            return;
+        }
         this.voice.prime();
-        if (this.voice.on) { this.askQuestion(''); } else { this.startRecording(); }
+        this.startRecording('');
     }
 
-    /* Reads the current question, then counts down to the recording. The
-       question is on the screen throughout, with a button to begin sooner. */
-    private askQuestion(opening: string) {
-        this.cancelLeadIn();
-        if (!this.voice.on) { this.beginLeadIn(); return; }
+    /* ---- reading the question, inside the recording ---------------------
 
+       WHY THE RECORDING STARTS WITH THE QUESTION
+       It used to start only after the question had been read out and a
+       three-second count. That gap - often 20 seconds or more, with the
+       question already on the screen - was watched by nothing: another
+       window, a covered camera, a phone, none of it reached the video, the
+       answer's percentages or the "while recording" reports.
+
+       Now the recorder starts the moment the question appears, and every
+       check runs from then on.
+         - The interviewer's voice must not end up in the answer (speakers
+           feed straight back into the microphone, and echo cancelling does
+           not cover the speech engine), so the microphone track is switched
+           off while it reads. HR sees the candidate listening, in silence.
+         - The answer clock starts when the reading ends. START ANSWERING NOW
+           ends it sooner.
+         - Without the voice there is a short silent read instead, sized to
+           the question (3-15 seconds).
+       The timeline records where the answer begins, so HR can skip the
+       reading. */
+    private beginReading(opening: string) {
+        this.reading = true;
+        this.speech.hold(true);
+        if (this.voice.on) { this.readAloud(opening); } else { this.readSilently(); }
+    }
+
+    private readAloud(opening: string) {
         var q = this.currentQuestion;
-        if (!q) { return; }
+        if (!q || !this.reading) { return; }
 
-        this.asking = true;
+        this.stopReadTimer();
+        this.voiceReading = true;
+        this.setMicLive(false);
+        var token = ++this.readToken;
+
         this.voice.say((opening ? opening + ' ' : '')
             + (this.totalCount === 1 ? 'Here is your question. '
                 : this.isLastQuestion ? 'Here is the last question. '
@@ -495,11 +593,92 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             /* Without its own full stop the next sentence would run into it. */
             + (q.QuestionText || '').trim().replace(/([^.!?\u06D4\u061F])$/, '$1.')
             + (q.TimeLimitSeconds > 0 ? ' You have ' + this.spokenTime(q.TimeLimitSeconds) + ' to answer.' : ''),
-            () => this.zone.run(() => {
-                if (!this.asking) { return; }
-                this.asking = false;
-                if (this.state === 'ready') { this.beginLeadIn(); }
+            (spoken) => this.zone.run(() => {
+                if (token !== this.readToken || !this.reading) { return; }
+                /* Nothing was heard - no voice on this machine. They read it
+                   themselves rather than being dropped straight into the
+                   answer. */
+                if (!spoken) { this.readSilently(); return; }
+                this.endReading();
             }));
+    }
+
+    private readSilently() {
+        if (!this.reading) { return; }
+        this.readToken++;
+        this.voiceReading = false;
+        this.voice.stop();
+        this.setMicLive(true);
+        this.speech.hold(true);
+
+        var q = this.currentQuestion;
+        var words = q ? (q.QuestionText || '').split(/\s+/).filter(function (w) { return !!w; }).length : 0;
+        this.stopReadTimer();
+        this.readCountdown = Math.min(15, Math.max(3, Math.ceil(words / 4)));
+        this.readTimer = setInterval(() => {
+            this.zone.run(() => {
+                this.readCountdown--;
+                if (this.readCountdown <= 0) { this.endReading(); }
+            });
+        }, 1000);
+    }
+
+    /* The answer begins: the voice has finished, the silent read has run
+       out, or the candidate pressed START ANSWERING NOW. */
+    endReading() {
+        if (!this.reading || this.state !== 'recording') { return; }
+        this.clearReading();
+        this.timeline.answerStarted(Date.now());
+        var q = this.currentQuestion;
+        this.secondsLeft = q && q.TimeLimitSeconds > 0 ? q.TimeLimitSeconds : 0;
+        if (this.secondsLeft > 0) { this.startTicking(); }
+    }
+
+    private clearReading() {
+        var wasReading = this.reading;
+        this.reading = false;
+        this.voiceReading = false;
+        this.readToken++;
+        this.stopReadTimer();
+        if (wasReading) { this.voice.stop(); }
+        this.setMicLive(true);
+        this.speech.hold(false);
+    }
+
+    private stopReadTimer() {
+        if (this.readTimer) { clearInterval(this.readTimer); this.readTimer = null; }
+        this.readCountdown = 0;
+    }
+
+    /* Switches the microphone into or out of the recording. A disabled
+       track records silence; the stream itself stays open. */
+    private setMicLive(on: boolean) {
+        var s = this.mediaStream;
+        if (!s || !s.getAudioTracks) { return; }
+        var tracks = s.getAudioTracks();
+        for (var i = 0; i < tracks.length; i++) { tracks[i].enabled = on; }
+    }
+
+    /* The recording stopped while the question was still being read - the
+       camera or microphone went, say. Nothing was answered, so nothing is
+       kept: the same question is asked again once things work. */
+    private abandonTake() {
+        this.clearReading();
+        this.stopTicking();
+        this.stopObservers();
+        this.answerTimeline = null;
+        this.abandoning = true;
+        try { this.recorder.stop(); } catch (e) { this.abandoning = false; }
+        this.forgetTake();
+        this.state = 'ready';
+    }
+
+    private forgetTake() {
+        this.chunks = [];
+        var q = this.currentQuestion;
+        if (!q || !this.access) { return; }
+        var key = pendingKey(this.access.AttemptId, q.AttemptQuestionId);
+        this.chunkWrites = this.chunkWrites.then(function () { return clearRecordingChunks(key); });
     }
 
     private spokenTime(seconds: number): string {
@@ -765,6 +944,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                 if (track.kind === 'audio') {
                     track.addEventListener('mute', function () {
                         if (self.watchedStream !== stream) { return; }
+                        self.timeline.on('mic');
                         self.zone.run(function () {
                             self.micMuted = true;
                             /* It can flicker, so only once it has lasted. */
@@ -774,6 +954,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                     });
                     track.addEventListener('unmute', function () {
                         if (self.watchedStream !== stream) { return; }
+                        self.timeline.off('mic');
                         self.zone.run(function () { self.micMuted = false; });
                     });
                     if (track.muted) { self.micMuted = true; }
@@ -813,7 +994,9 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     private onDeviceLost(kind: string) {
         if (this.deviceLost) { return; }
 
-        var wasRecording = this.state === 'recording';
+        /* Answering, not still listening to the question: only an answer
+           under way is kept. */
+        var wasRecording = this.state === 'recording' && !this.reading;
         var q = this.currentQuestion;
 
         this.deviceLost = kind;
@@ -832,6 +1015,11 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
 
         if (wasRecording) {
             this.stopRecording();
+        } else if (this.state === 'recording') {
+            /* Still on the question being read: nothing answered, nothing
+               kept, and the same question is asked again afterwards. */
+            this.abandonTake();
+            this.enterDevicePause();
         } else if (this.state === 'ready') {
             this.enterDevicePause();
         }
@@ -1003,7 +1191,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     /* ---- starting ---------------------------------------------------------- */
 
     get canStart(): boolean {
-        return !!this.mediaStream && this.agreeConsent && this.state === 'consent';
+        return !!this.mediaStream && this.agreeConsent && this.state === 'consent' && !this.cameraBlocked;
     }
 
     /* Consent is recorded only once we know a camera actually exists. Consent
@@ -1011,6 +1199,12 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
        evidence, not useful evidence. */
     beginInterview() {
         if (!this.canStart) { return; }
+
+        /* Full screen has to be asked for here, inside the click: a browser
+           refuses it from anything that is not the candidate's own action. */
+        this.guard.enterFullscreen().then((ok) => {
+            this.zone.run(() => { this.onLayoutChanged(); });
+        });
 
         this.state = 'arming';
         this.hush();
@@ -1118,6 +1312,10 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             self.zone.run(function () { self.onVisibilityChange(); });
         };
         document.addEventListener('visibilitychange', this.visibilityHandler);
+
+        this.guard.start();
+        this.onLayoutChanged();
+        this.reportSecondScreen();
     }
 
     private stopHeartbeatAndVisibility() {
@@ -1130,6 +1328,12 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
 
     private stopGuards() {
         this.stopHeartbeatAndVisibility();
+        /* Report a layout lapse still open, then let go of full screen: the
+           interview is over (or paused elsewhere) and nobody should be left
+           stuck in it. */
+        this.flushLayoutLapse();
+        this.guard.stop();
+        this.guard.exitFullscreen();
         this.holdsSession = false;
         if (this.channel) { try { this.channel.close(); } catch (e) { /* closed */ } this.channel = null; }
         this.stopConnectionWatch();
@@ -1146,11 +1350,13 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         if (document.hidden) {
             if (!this.interviewRunning) { return; }
             this.hiddenAt = Date.now();
-            this.hiddenWhileRecording = this.state === 'recording';
+            this.hiddenWhileRecording = this.state === 'recording' && !this.reading;
+            this.timeline.on('tab');
             this.hiddenQuestionId = this.currentQuestion ? this.currentQuestion.AttemptQuestionId : 0;
             return;
         }
 
+        this.timeline.off('tab');
         if (!this.hiddenAt) { return; }
         var away = Math.round((Date.now() - this.hiddenAt) / 1000);
         this.hiddenAt = 0;
@@ -1174,6 +1380,96 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             err => { if (this.isSuperseded(err)) { this.supersede(); } });
     }
 
+    /* ---- the interview window (window-guard.ts) ----------------------------- */
+
+    /* Back in the interview window after working in another one. Under a
+       second is a notification or the OS switcher, as with the tab check. */
+    private onWindowFocusReturned(awayMs: number) {
+        /* Not on the camera/microphone screen: fixing a device can mean the
+           system settings, which is what they were asked to do. */
+        if (!this.interviewRunning || this.state === 'device') { return; }
+        var away = Math.round(awayMs / 1000);
+        if (away < 1) { return; }
+        this.timeline.span('window', Date.now() - awayMs, Date.now());
+
+        this.focusLossCount++;
+        this.tabWarning = this.focusLossCount === 1
+            ? 'You used another window. Please stay on the interview until you finish — this has been noted for the hiring team.'
+            : 'You used another window again (' + this.focusLossCount + ' times). Each time is shared with the hiring team.';
+        this.announce('Please stay on the interview until you finish.');
+
+        this.sendWindowEvent('focus', away,
+            this.state === 'recording' && !this.reading,
+            this.currentQuestion ? this.currentQuestion.AttemptQuestionId : 0);
+    }
+
+    /* Full screen or the window size changed. Times each lapse from when the
+       layout went wrong to when it came back. */
+    private onLayoutChanged() {
+        var ok = this.guard.layoutOk;
+        /* Not counted on the camera/microphone screen either (see
+           onWindowFocusReturned); a lapse already open is closed off. The
+           next question still waits for full screen. */
+        if (!this.interviewRunning || this.state === 'device') {
+            if (ok && this.layoutLostAt) { this.timeline.off('layout'); this.flushLayoutLapse(); }
+            this.layoutOk = ok;
+            return;
+        }
+
+        if (!ok && this.layoutOk) {
+            this.layoutLostAt = Date.now();
+            this.layoutLostKind = this.guard.fullscreenRequired ? 'fullscreen' : 'window';
+            this.layoutLostWhileRecording = this.state === 'recording' && !this.reading;
+            this.timeline.on('layout');
+            this.layoutLostQuestionId = this.currentQuestion ? this.currentQuestion.AttemptQuestionId : 0;
+            this.layoutLostPercent = this.guard.windowPercent;
+            this.announce(this.guard.fullscreenRequired
+                ? 'Please return to full screen to continue the interview.'
+                : 'Please make the interview window fill your screen.');
+        } else if (ok && !this.layoutOk) {
+            this.timeline.off('layout');
+            this.flushLayoutLapse();
+        }
+        this.layoutOk = ok;
+    }
+
+    private flushLayoutLapse() {
+        if (!this.layoutLostAt) { return; }
+        var away = Math.round((Date.now() - this.layoutLostAt) / 1000);
+        this.layoutLostAt = 0;
+        if (away < 1) { return; }
+        this.sendWindowEvent(this.layoutLostKind, away, this.layoutLostWhileRecording,
+                             this.layoutLostQuestionId,
+                             this.layoutLostKind === 'window' ? this.layoutLostPercent : undefined);
+    }
+
+    /* Once per sitting, and only where the browser actually says so. */
+    private reportSecondScreen() {
+        if (this.secondScreenReported || this.guard.secondScreen !== true) { return; }
+        this.secondScreenReported = true;
+        this.sendWindowEvent('display', 0, false, 0);
+    }
+
+    /* The FULL SCREEN button on the alert. A click, so the browser allows it. */
+    returnToFullscreen() {
+        this.guard.enterFullscreen().then(() => {
+            this.zone.run(() => { this.onLayoutChanged(); });
+        });
+    }
+
+    /* Fire and forget, like the tab switch: losing a report must never cost
+       the candidate their interview. */
+    private sendWindowEvent(kind: string, awaySeconds: number, whileRecording: boolean,
+                            attemptQuestionId: number, windowPercent?: number) {
+        if (!this.access) { return; }
+        this.api.reportWindowEvent(this.token, this.access.AttemptId, {
+            kind: kind, attemptQuestionId: attemptQuestionId, awaySeconds: awaySeconds,
+            whileRecording: whileRecording, windowPercent: windowPercent
+        }).subscribe(
+            () => { },
+            err => { if (this.isSuperseded(err)) { this.supersede(); } });
+    }
+
     private isSuperseded(err: any): boolean {
         return !!err && err.status === 409 && !!err.error && err.error.code === 'SessionSuperseded';
     }
@@ -1191,6 +1487,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.pendingFinish = false;
         this.deviceLost = '';
         this.stopTicking();
+        this.clearReading();
         this.cancelLeadIn();
         this.stopMicMeter();
         this.stopObservers();
@@ -1262,7 +1559,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         return this.questions[this.currentIndex] || null;
     }
 
-    startRecording() {
+    startRecording(opening?: string) {
         if (this.state !== 'ready' || !this.mediaStream) { return; }
         this.cancelLeadIn();
         /* Nothing of the interviewer's may run into the answer. */
@@ -1274,6 +1571,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.chunks = [];
         this.errorMsg = '';
         this.silenceNotice = '';
+        this.answerTimeline = null;
 
         /* Ask the browser what it can actually produce rather than assuming.
            An empty string means "no opinion" - we hand MediaRecorder no
@@ -1321,12 +1619,13 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.recorder.ondataavailable = (e: any) => {
             if (!e.data || e.data.size <= 0) { return; }
             this.chunks.push(e.data);
-            if (this.discardRecording) { return; }
+            if (this.discardRecording || this.abandoning) { return; }
 
             var chunk: RecordingChunk = {
                 key: chunkBase.key, seq: seq++, attemptId: chunkBase.attemptId,
                 attemptQuestionId: chunkBase.attemptQuestionId, startedAt: chunkBase.startedAt,
-                fileName: chunkBase.fileName, mime: chunkBase.mime, data: e.data, at: Date.now()
+                fileName: chunkBase.fileName, mime: chunkBase.mime, data: e.data, at: Date.now(),
+                answering: !this.reading
             };
             this.chunkWrites = this.chunkWrites.then(function () { return appendRecordingChunk(chunk); });
         };
@@ -1337,7 +1636,20 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             /* A tab that has been taken over must not upload its half answer
                on top of the tab that now holds the interview. */
             if (this.discardRecording) { this.chunks = []; return; }
+            /* Dropped while the question was read (abandonTake). */
+            if (this.abandoning) { this.abandoning = false; this.forgetTake(); return; }
             this.zone.run(() => {
+                /* Stopped by the browser itself before any answer began:
+                   treated the same way. */
+                if (this.reading) {
+                    this.clearReading();
+                    this.stopTicking();
+                    this.stopObservers();
+                    this.answerTimeline = null;
+                    this.forgetTake();
+                    this.state = 'ready';
+                    return;
+                }
                 /* The recorder can stop on its own - a browser stops it when
                    a device it records from goes away - without passing
                    through stopRecording. Tidy up here as well, so the
@@ -1354,6 +1666,15 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.startedAt = Date.now();
         this.state = 'recording';
 
+        /* Whatever is already the case at the start is on the timeline from
+           second 0. */
+        this.timeline.begin(this.startedAt);
+        if (this.cameraBlocked) { this.timeline.on('camera'); }
+        if (document.hidden) { this.timeline.on('tab'); }
+        if (!this.layoutOk) { this.timeline.on('layout'); }
+        if (this.micMuted) { this.timeline.on('mic'); }
+        if (this.networkDown) { this.timeline.on('offline'); }
+
         /* Pieces should arrive every second. If none has, ask for one: some
            browsers are only slow to hand them over, and an answer must not be
            cut off for that. Only when asking brings nothing either is nothing
@@ -1369,11 +1690,12 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
 
         this.startObservers();
 
-        /* A limit of 0 - or a missing one - means the applicant answers for as
-           long as they need and stops when they are ready. No countdown is
-           started, so nothing can cut them off mid-sentence. */
+        /* The clock is not running yet: it starts once the question has been
+           read (endReading). A limit of 0 - or a missing one - means the
+           applicant answers for as long as they need; no countdown is
+           started then, so nothing can cut them off mid-sentence. */
         this.secondsLeft = q.TimeLimitSeconds > 0 ? q.TimeLimitSeconds : 0;
-        if (this.secondsLeft > 0) { this.startTicking(); }
+        this.beginReading(opening || '');
     }
 
     /* Whether this answer is on the clock. Drives the countdown pill and the
@@ -1400,6 +1722,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
        the edge of the video along with the alert itself. */
     get needsAttention(): boolean {
         return this.isTimeLow || !!this.tabWarning
+            || (this.live && this.cameraBlocked)
+            || (this.live && !this.layoutOk)
             || (this.state === 'recording' && (!!this.silenceNotice || this.networkDown))
             || (this.live && (this.micMuted || !!this.errorMsg));
     }
@@ -1413,6 +1737,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
 
     stopRecording() {
         if (this.state !== 'recording') { return; }
+        /* Nothing has been answered yet: there is nothing to keep. */
+        if (this.reading) { this.abandonTake(); return; }
         this.stopTicking();
         this.silenceNotice = '';
         this.hush();
@@ -1444,6 +1770,8 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
        the applicant notices nothing, and the answer is recorded as always. */
     private startObservers() {
         var self = this;
+        this.answerCamera = null;
+        this.camera.beginCounting();
 
         this.speech.start(this.mediaStream, function () {
             /* The chime, with the on-screen line as its companion and its
@@ -1451,6 +1779,9 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                notice shows either way rather than only when the sound fails.
                Not the voice: see announce(). */
             playSilenceCue();
+            /* The prompt comes after 30 seconds of quiet, so that is when
+               the silence began. */
+            self.timeline.on('silence', Date.now() - 30000);
             self.zone.run(function () {
                 self.silenceNotice = self.isLastQuestion
                     ? 'Still recording \u2014 carry on, or finish when you are done.'
@@ -1461,6 +1792,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
                Leaving it up would sit over the video for the rest of the
                answer, still telling someone who is mid-sentence that we are
                waiting for them. */
+            self.timeline.off('silence');
             self.zone.run(function () { self.silenceNotice = ''; });
         });
 
@@ -1469,6 +1801,11 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             ? this.preview.nativeElement
             : null;
 
+        this.pose.onState = function (st: string) {
+            if (st === 'noface') { self.timeline.off('lookaway'); self.timeline.on('noface'); }
+            else if (st === 'away') { self.timeline.off('noface'); self.timeline.on('lookaway'); }
+            else { self.timeline.off('noface'); self.timeline.off('lookaway'); }
+        };
         this.pose.start(videoEl).then(function (ok) {
             self.poseActive = ok;
         }, function () {
@@ -1479,6 +1816,15 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
     private stopObservers() {
         try { this.speech.stop(); } catch (e) { /* nothing to stop */ }
         try { this.pose.stop(); } catch (e) { /* nothing to stop */ }
+        try {
+            var cam = this.camera.endCounting();
+            if (cam.sampleCount > 0) { this.answerCamera = cam; }
+        } catch (e) { /* nothing counted */ }
+        this.pose.onState = null;
+        /* Only the first stop of an answer has a timeline to hand over; a
+           later call must not wipe it before the metrics are sent. */
+        var snap = this.timeline.finish(Date.now());
+        if (snap) { this.answerTimeline = snap; }
     }
 
     /* Sends what was observed, after the answer itself is safely stored.
@@ -1507,6 +1853,19 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             SilenceAlertCount: speechSummary.silenceAlertCount
         };
 
+        /* Measured, even if no face was ever found. The other pose figures
+           mean nothing without a face, but "never saw a face" is itself the
+           thing HR needs to know - leaving it out made a covered camera look
+           like a browser that simply had no pose model. */
+        if (!hasPose && this.poseActive && poseSummary.sampleCount > 0) {
+            metrics.FaceVisiblePercent = poseSummary.faceVisiblePercent;
+        }
+
+        var cam = this.answerCamera;
+        if (cam && cam.sampleCount > 0) {
+            metrics.CameraBlockedPercent = cam.blockedPercent;
+        }
+
         if (hasPose) {
             metrics.FaceVisiblePercent = poseSummary.faceVisiblePercent;
             metrics.StabilityScore = poseSummary.stabilityScore;
@@ -1516,6 +1875,11 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
             metrics.MeanAbsPitchDegrees = poseSummary.meanAbsPitchDegrees;
             metrics.MaxAbsYawDegrees = poseSummary.maxAbsYawDegrees;
             metrics.MaxAbsPitchDegrees = poseSummary.maxAbsPitchDegrees;
+        }
+
+        /* When things happened in the answer, for HR to skip to. */
+        if (this.answerTimeline) {
+            metrics.MetricsJson = JSON.stringify({ timeline: this.answerTimeline });
         }
 
         this.api.saveQuestionMetrics(this.token, this.access.AttemptId,
@@ -1885,6 +2249,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
 
     private onBrowserOffline() {
         this.networkDown = true;
+        this.timeline.on('offline');
 
         /* A send in flight will not finish now. Stopping it here moves to the
            offline screen at once, rather than after a long network timeout. */
@@ -1902,6 +2267,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
 
     private onBrowserOnline() {
         this.networkDown = false;
+        this.timeline.off('offline');
         this.retryNow();
     }
 
@@ -2000,7 +2366,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         if (this.state !== 'ready') { return; }
         this.announce(this.notice || this.answeredCount > 0
             ? this.notice + ' Press ' + this.startLabel + ' when you are ready.'
-            : 'Let\'s begin. ' + (this.voice.on ? 'I will read each question to you, then count down to the recording. ' : '')
+            : 'Let\'s begin. ' + (this.voice.on ? 'Recording starts as each question appears. Your microphone is off while I read it, and your time starts when I finish. ' : '')
                 + 'Press ' + this.startLabel + ' when you are ready.');
     }
 
@@ -2023,48 +2389,27 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         /* The first question keeps its button: nothing should record before
            the applicant has deliberately begun. */
         if (!leadIn || this.answeredIds.length === 0) { return; }
-        this.askQuestion(wasOffline ? 'You are back online.' : 'Thank you.');
+        /* Never into a recording behind the candidate's back: away from the
+           tab or out of full screen, the question waits behind its button,
+           which also puts full screen back. */
+        if (document.hidden || !this.layoutOk) { return; }
+        this.startRecording(wasOffline ? 'You are back online.' : 'Thank you.');
     }
 
     /* After the first answer, the interview carries itself: the next
-       question starts recording on its own and the applicant's only decision
-       is when to move on.
-
-       WHY A FEW SECONDS AND NOT INSTANTLY
-       The question appears and the recording begins in the same instant
-       otherwise, so the first thing on the tape is somebody reading. The
-       count is visible, so nobody is surprised by it.
+       question starts recording on its own (see beginReading) and the
+       applicant's only decision is when to move on.
 
        ONLY WITHIN A SITTING
-       This runs from advance(), which means it follows an answer the
+       That happens from advance(), which means it follows an answer the
        applicant just gave. Someone who reconnects mid-interview lands on
        'ready' through the loading path instead and still gets a button -
        being dropped straight into a recording you did not ask for, moments
        after your connection came back, would be alarming. */
-    private beginLeadIn() {
-        this.cancelLeadIn();
-
-        var self = this;
-        this.autoStartIn = 3;
-
-        this.leadInHandle = setInterval(function () {
-            self.zone.run(function () {
-                self.autoStartIn--;
-                if (self.autoStartIn > 0) { return; }
-
-                self.cancelLeadIn();
-                /* Only if nothing else moved in the meantime - they may have
-                   pressed finish, or an error may have landed. */
-                if (self.state === 'ready') { self.startRecording(); }
-            });
-        }, 1000);
-    }
 
     private cancelLeadIn() {
         if (this.leadInHandle) { clearInterval(this.leadInHandle); this.leadInHandle = null; }
         this.autoStartIn = 0;
-        /* Whatever stops the countdown stops the question being read too. */
-        if (this.asking) { this.asking = false; this.voice.stop(); }
     }
 
     /* Whether moving on from here ends the interview rather than opening
@@ -2080,7 +2425,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
        liked, which the timed ones are meant to prevent and which made the
        first answer not comparable with the rest. */
     get isAwaitingStart(): boolean {
-        return this.state === 'ready' && !this.autoStartIn && !this.asking;
+        return this.state === 'ready' && !this.autoStartIn;
     }
 
     readonly startLabel = 'Start Answering';
@@ -2149,6 +2494,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.abortTransfers();
         this.deviceLost = '';
         this.stopGuards();
+        this.clearReading();
         this.stopTicking();
         this.cancelLeadIn();
         this.stopObservers();

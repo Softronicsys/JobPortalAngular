@@ -187,6 +187,10 @@ export class PoseTracker {
     private maxAbsPitch = 0;
     private deviationSum = 0;
 
+    /* Each sample's verdict, for the answer timeline (answer-timeline.ts):
+       'noface', 'away' or 'ok'. Optional; nothing here depends on it. */
+    onState: (state: string) => void = null;
+
     /* look-away run tracking */
     private awayMs = 0;
     private awayTotalMs = 0;
@@ -334,6 +338,7 @@ export class PoseTracker {
                between someone who left and someone the model lost - so only
                the visibility figure moves. */
             this.endAwayRun();
+            this.emit('noface');
             return;
         }
 
@@ -360,6 +365,7 @@ export class PoseTracker {
             this.baseCount++;
             this.baseYaw = this.baseYawSum / this.baseCount;
             this.basePitch = this.basePitchSum / this.baseCount;
+            this.emit('ok');
             return;
         }
 
@@ -384,8 +390,16 @@ export class PoseTracker {
                 this.countedThisRun = true;
                 this.awayCount++;
             }
+            this.emit('away');
         } else {
             this.endAwayRun();
+            this.emit('ok');
+        }
+    }
+
+    private emit(state: string) {
+        if (this.onState) {
+            try { this.onState(state); } catch (e) { /* a listener must not break sampling */ }
         }
     }
 
