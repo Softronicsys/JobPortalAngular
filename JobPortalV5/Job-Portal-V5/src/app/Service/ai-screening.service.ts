@@ -55,6 +55,11 @@ export interface ScreeningQuestionMetrics {
     SpeakingPercent?: number;
     LongestSilenceSeconds?: number;
     SilenceAlertCount?: number;
+
+    /* camera covered or too dark, share of the answer */
+    CameraBlockedPercent?: number;
+    /* when each thing happened in this recording, as JSON text */
+    MetricsJson?: string;
 }
 
 /* The company's portal colours, served with both landing payloads.
@@ -301,10 +306,10 @@ export class AiScreeningService {
 
     /* Makes this tab the one in use. The newest claim wins, so reopening the
        link in a new tab or on another device takes over from the old one. */
-    claimRoomSession(roomToken: string, attemptId: number): Observable<{ Active: boolean }> {
+    claimRoomSession(roomToken: string, attemptId: number, closedSession: string | null): Observable<{ Active: boolean }> {
         return this.http.post<{ Active: boolean }>(
             this.url('api/AIScreeningRoom/ClaimSession'),
-            { AttemptId: attemptId },
+            { AttemptId: attemptId, ClosedSessionId: closedSession },
             { headers: this.roomHeaders(roomToken) });
     }
 
@@ -525,11 +530,14 @@ export class AiScreeningService {
                     'LookAwayCount', 'LookAwaySeconds',
                     'MeanAbsYawDegrees', 'MeanAbsPitchDegrees',
                     'MaxAbsYawDegrees', 'MaxAbsPitchDegrees',
-                    'SpeakingPercent', 'LongestSilenceSeconds', 'SilenceAlertCount'];
+                    'SpeakingPercent', 'LongestSilenceSeconds', 'SilenceAlertCount',
+                    'CameraBlockedPercent'];
         for (var i = 0; i < keys.length; i++) {
             var v = (metrics as any)[keys[i]];
             if (v !== null && v !== undefined && !isNaN(v)) { body[keys[i]] = v; }
         }
+        /* Text, so it cannot go through the number check above. */
+        if (metrics.MetricsJson) { body.MetricsJson = metrics.MetricsJson; }
 
         return this.http.post<any>(
             this.url('api/AIScreeningRoom/SaveQuestionMetrics'),

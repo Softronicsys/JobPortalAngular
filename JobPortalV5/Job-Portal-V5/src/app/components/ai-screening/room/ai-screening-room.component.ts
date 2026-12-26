@@ -1228,7 +1228,49 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
        writes from a tab that does not hold the interview are refused. On a
        resume this is also the moment this tab takes over from any other. */
     private claimSession(attemptId: number) {
-        this.api.claimRoomSession(this.token, attemptId).subscribe(
+        this.closedPageSession(attemptId).then(gone => this.claimAs(attemptId, gone));
+    }
+
+    /* The session of an earlier page in THIS browser that had the interview
+       and is no longer open, or null. A closing page tells the server it is
+       leaving, but a browser that is shut down (or crashes) usually takes that
+       message with it, and the candidate coming straight back was then shown to
+       HR as a second copy. So the last holder in this browser is remembered,
+       and if no open page holds the interview's lock any more, it is gone. */
+    private closedPageSession(attemptId: number): Promise<string | null> {
+        var last: string | null = null;
+        try { last = window.localStorage.getItem(this.holderKey(attemptId)); } catch (e) { /* storage blocked */ }
+        var locks: any = (navigator as any).locks;
+        if (!last || last === this.api.roomSessionId || !locks || !locks.query) { return Promise.resolve(null); }
+
+        var name = this.holderKey(attemptId);
+        return locks.query().then(function (state: any) {
+            var held = (state && state.held) || [];
+            return held.some(function (l: any) { return l.name === name; }) ? null : last;
+        }, function () { return null; });
+    }
+
+    /* Held for as long as this page runs the interview. The browser lets go
+       of it by itself when the page is gone, however it went. */
+    private releaseHolderLock: (() => void) | null = null;
+
+    private holdInterview(attemptId: number) {
+        try { window.localStorage.setItem(this.holderKey(attemptId), this.api.roomSessionId); } catch (e) { /* storage blocked */ }
+        var locks: any = (navigator as any).locks;
+        if (!locks || !locks.request || this.releaseHolderLock) { return; }
+
+        /* "shared", so taking over from another tab never waits for it. */
+        var kept = new Promise<void>(resolve => { this.releaseHolderLock = resolve; });
+        try {
+            locks.request(this.holderKey(attemptId), { mode: 'shared' }, function () { return kept; })
+                .catch(function () { /* not available: the server's own check still applies */ });
+        } catch (e) { /* as above */ }
+    }
+
+    private holderKey(attemptId: number): string { return 'ai-screening-holder-' + attemptId; }
+
+    private claimAs(attemptId: number, closedSession: string | null) {
+        this.api.claimRoomSession(this.token, attemptId, closedSession).subscribe(
             () => {
                 this.startGuards(attemptId);
                 this.recordConsents(attemptId);
@@ -1292,6 +1334,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         var self = this;
 
         this.holdsSession = true;
+        this.holdInterview(attemptId);
         this.openChannel(attemptId);
         if (this.channel) {
             try { this.channel.postMessage({ type: 'claimed', session: this.api.roomSessionId }); } catch (e) { /* closed */ }
@@ -1335,6 +1378,7 @@ export class AiScreeningRoomComponent implements OnInit, OnDestroy, AfterViewChe
         this.guard.stop();
         this.guard.exitFullscreen();
         this.holdsSession = false;
+        if (this.releaseHolderLock) { this.releaseHolderLock(); this.releaseHolderLock = null; }
         if (this.channel) { try { this.channel.close(); } catch (e) { /* closed */ } this.channel = null; }
         this.stopConnectionWatch();
     }

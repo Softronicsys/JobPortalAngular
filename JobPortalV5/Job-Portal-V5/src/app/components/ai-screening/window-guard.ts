@@ -109,8 +109,12 @@ export class WindowGuard {
 
         var el: any = document.documentElement;
         var self = this;
+        /* Once granted, the time limit below no longer applies: somebody who
+           leaves full screen within those 2 seconds has left it, and must not
+           be taken for a browser that cannot do it. */
+        var granted = false;
         var refuse = function () {
-            if (self.isFullscreen) { return true; }
+            if (granted || self.isFullscreen) { return true; }
             self.fullscreenRefused = true;
             self.events.layoutChanged();
             return false;
@@ -120,7 +124,7 @@ export class WindowGuard {
         try {
             var p = el.requestFullscreen ? el.requestFullscreen({ navigationUI: 'hide' }) : el.webkitRequestFullscreen();
             request = p && p.then
-                ? p.then(function () { return true; }, refuse)
+                ? p.then(function () { granted = true; return true; }, refuse)
                 : Promise.resolve(true);
         } catch (e) {
             return Promise.resolve(refuse());
